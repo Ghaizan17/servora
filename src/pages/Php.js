@@ -543,17 +543,36 @@ export function Php() {
     row.className = "flex flex-wrap items-center gap-3 px-4 py-3";
     row.dataset.version = entry.version;
     row.dataset.missing = "true";
+    // The backend asks dnf which builds the Remi repository still has on this
+    // Fedora release. `installable: false` means the phpNN-php-* packages do not
+    // exist here, so the Install action would only produce
+    // "No match for argument: php74-php-fpm".
+    const unavailable = entry.installable === false;
     row.innerHTML = `
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <h3 class="truncate text-[13px] font-medium text-muted">${escapeHtml(entry.label)}</h3>
+          <h3 class="truncate text-[13px] font-medium ${unavailable ? "text-muted" : "text-ink"}">${escapeHtml(entry.label)}</h3>
           <span class="badge state-inactive"><span class="dot"></span>Not installed</span>
+          ${
+            unavailable
+              ? `<span class="badge state-failed" title="${escapeHtml(entry.unavailableReason ?? "")}">${icons.alert(11)}<span>Unavailable</span></span>`
+              : ""
+          }
         </div>
         <p class="mt-0.5 truncate font-mono text-[11px] text-muted">${escapeHtml(entry.unit ?? "no systemd unit")}</p>
+        ${
+          unavailable && entry.unavailableReason
+            ? `<p class="mt-1 text-[11px] leading-relaxed text-warn">${escapeHtml(entry.unavailableReason)}</p>`
+            : ""
+        }
       </div>
       <div class="ml-auto flex items-center gap-1">
         <button type="button" data-copy-command class="chip" title="Copy the dnf command instead">${icons.copy(14)}<span>Copy</span></button>
-        <button type="button" data-install class="chip chip-ok">${icons.download(14)}<span>Install</span></button>
+        <button type="button" data-install class="chip chip-ok" ${
+          unavailable
+            ? `disabled title="${escapeHtml(entry.unavailableReason ?? "not available on this Fedora release")}"`
+            : ""
+        }>${icons.download(14)}<span>Install</span></button>
       </div>
     `;
     row.querySelector("[data-install]").addEventListener("click", () => installVersion(entry));
@@ -981,6 +1000,17 @@ export function Php() {
   async function installVersion(entry) {
     if (busy) return;
     if (entry.installed) return;
+    // The row disables the button already; this keeps the keyboard and the
+    // palette honest too, and explains why instead of running dnf.
+    if (entry.installable === false) {
+      toast({
+        tone: "warn",
+        title: `${entry.label} is not available here`,
+        message: entry.unavailableReason ?? "This Fedora release does not build that version.",
+        timeout: 9000,
+      });
+      return;
+    }
     busy = true;
     refs.install.disabled = true;
     for (const button of refs.runtimes.querySelectorAll("[data-install]")) button.disabled = true;

@@ -49,6 +49,35 @@ fn php_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, PhpInven
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// How long the Remi package list is reused. It only changes when the
+/// repository does, and asking costs one `dnf repoquery` run.
+const REMI_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Which parallel PHP builds the Remi repository offers on this release.
+///
+/// `None` when the question cannot be answered (no dnf, no repository, offline);
+/// the catalogue then keeps every version installable instead of guessing.
+fn remi_availability(fedora_release: Option<&str>) -> Option<php::RemiAvailability> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Option<php::RemiAvailability>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < REMI_TTL {
+                return value.clone();
+            }
+        }
+    }
+
+    let answer = php::query_remi_versions(fedora_release);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), answer.clone()));
+    }
+    answer
+}
+
 /// Fedora release string from `/etc/fedora-release`, used to build the Remi
 /// release RPM URL.
 fn read_fedora_release() -> Option<String> {
@@ -414,7 +443,9 @@ impl SiteService {
         let global = self.global_php_version();
         let resolution = inventory.resolve(None, global.as_deref());
         let no_runtimes = inventory.runtimes.is_empty();
-        let catalog = php::catalog(&inventory);
+        let fedora_release = read_fedora_release();
+        let availability = remi_availability(fedora_release.as_deref());
+        let catalog = php::catalog(&inventory, availability.as_ref());
         PhpInfo {
             runtimes: inventory.runtimes,
             phpenv: inventory.phpenv,
@@ -606,7 +637,9 @@ impl SiteService {
 
     pub async fn install_php(&self, selector: &str) -> AppResult<SiteOperationReport> {
         let inventory = self.php_inventory();
-        let entry = php::catalog(&inventory)
+        let fedora_release = read_fedora_release();
+        let availability = remi_availability(fedora_release.as_deref());
+        let entry = php::catalog(&inventory, availability.as_ref())
             .into_iter()
             .find(|entry| entry.selector == selector)
             .ok_or_else(|| {
@@ -622,7 +655,10 @@ impl SiteService {
             ))));
         }
 
-        let fedora_release = read_fedora_release();
+        // Fail with the reason instead of letting dnf answer
+        // "No match for argument: php74-php-fpm".
+        php::ensure_installable(&entry).map_err(AppError::from)?;
+
         let plan = servora_core::operations::install_php_plan(
             &entry,
             remi_repository_configured(),

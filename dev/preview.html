@@ -224,10 +224,13 @@
             note: "The PHP version Fedora ships, served by php-fpm.service.",
           },
         ];
+        // Mirrors what Remi actually builds on Fedora 45 (php82…php86).
+        const offered = new Set(["82", "83", "84", "85", "86"]);
         for (const version of known) {
           const selector = `remi-${version}`;
           const runtime = runtimes.find((candidate) => candidate.id === selector);
           const digits = version.replace(".", "");
+          const installable = offered.has(digits);
           entries.push({
             version,
             selector,
@@ -239,6 +242,10 @@
             poolReady: Boolean(runtime?.poolReady),
             command: `sudo dnf install -y php${digits}-php-fpm php${digits}-php-cli`,
             note: "Remi package: enable the Remi repository once, then each version ships its own php-fpm unit and pool.",
+            installable,
+            unavailableReason: installable
+              ? null
+              : `Remi does not build PHP ${version} for Fedora 45 — it only offers 8.2, 8.3, 8.4, 8.5, 8.6. The php${digits}-php-* packages do not exist, so \`dnf\` answers “No match for argument”.`,
           });
         }
         return entries;

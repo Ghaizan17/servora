@@ -269,3 +269,49 @@ fn disk_figures_follow_the_servora_data_directory() {
         resources.disk_mount
     );
 }
+
+#[test]
+fn the_catalogue_knows_what_this_fedora_can_install() {
+    // The real question, asked of the real repository: a version Remi no longer
+    // builds must be marked unavailable instead of failing later inside dnf.
+    let release = std::fs::read_to_string("/etc/fedora-release").ok();
+    let Some(availability) =
+        servora_lib::servora_core::php::query_remi_versions(release.as_deref())
+    else {
+        eprintln!("no answer from dnf; skipping");
+        return;
+    };
+    assert!(
+        !availability.versions.is_empty(),
+        "a repository that answers lists packages"
+    );
+    eprintln!(
+        "{} offers {}",
+        availability.fedora_label(),
+        availability.offered_versions()
+    );
+
+    let service = site_service();
+    let info = service.php_info();
+    let unavailable: Vec<&str> = info
+        .catalog
+        .iter()
+        .filter(|entry| !entry.installable)
+        .map(|entry| entry.version.as_str())
+        .collect();
+    let installable: Vec<&str> = info
+        .catalog
+        .iter()
+        .filter(|entry| entry.version != "system" && entry.installable)
+        .map(|entry| entry.version.as_str())
+        .collect();
+    eprintln!("installable: {installable:?}; unavailable: {unavailable:?}");
+
+    for entry in info.catalog.iter().filter(|entry| !entry.installable) {
+        assert!(
+            entry.unavailable_reason.is_some(),
+            "{} must explain itself",
+            entry.version
+        );
+    }
+}

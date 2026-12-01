@@ -321,6 +321,124 @@ pub struct PhpCatalogEntry {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// False when the Remi repository on this Fedora release does not build the
+    /// version at all, so `dnf` would answer "No match for argument".
+    #[serde(default = "default_true")]
+    pub installable: bool,
+    /// Short, user-facing reason for `installable == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Which parallel PHP builds the Remi repository offers on this machine.
+///
+/// Read from `dnf repoquery` once and reused: Remi stops building a branch on
+/// newer Fedora releases (7.4, 8.0 and 8.1 are gone on Fedora 45), and a version
+/// that is not built cannot be installed by naming its packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemiAvailability {
+    /// Version digits of the `phpNN-php-cli` packages that resolve, e.g. `82`.
+    pub versions: Vec<String>,
+    /// Fedora release the answer belongs to, for the message shown to the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fedora_release: Option<String>,
+}
+
+impl RemiAvailability {
+    /// Does this release build `version` (`7.4`, `8.2`, …)?
+    pub fn offers(&self, version: &str) -> bool {
+        let digits = version.replace('.', "");
+        self.versions.iter().any(|offered| offered == &digits)
+    }
+
+    /// `Fedora 45` or `this Fedora release`, for error messages.
+    pub fn fedora_label(&self) -> String {
+        let release: String = self
+            .fedora_release
+            .as_deref()
+            .map(|raw| {
+                raw.chars()
+                    .filter(char::is_ascii_digit)
+                    .take(2)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if release.is_empty() {
+            "this Fedora release".to_string()
+        } else {
+            format!("Fedora {release}")
+        }
+    }
+
+    /// Versions Remi does offer, as `8.2, 8.3, 8.4`, for the hint.
+    pub fn offered_versions(&self) -> String {
+        let mut versions: Vec<String> = self
+            .versions
+            .iter()
+            .filter_map(|digits| {
+                (digits.len() == 2).then(|| format!("{}.{}", &digits[..1], &digits[1..]))
+            })
+            .collect();
+        versions.sort();
+        versions.join(", ")
+    }
+}
+
+/// Ask dnf which parallel PHP builds the Remi repository provides.
+///
+/// One `repoquery` call, no shell, no privilege. `None` means the question could
+/// not be answered (no dnf, no network, no Remi repository), and the caller then
+/// keeps every version installable instead of guessing.
+pub fn query_remi_versions(fedora_release: Option<&str>) -> Option<RemiAvailability> {
+    let output = std::process::Command::new("dnf")
+        .args([
+            "-q",
+            "--enablerepo=remi",
+            "--enablerepo=remi-modular",
+            "repoquery",
+            "--available",
+            "--queryformat",
+            "%{name}\n",
+            "php??-php-cli",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let versions = parse_remi_versions(&text);
+    if versions.is_empty() {
+        return None;
+    }
+    Some(RemiAvailability {
+        versions,
+        fedora_release: fedora_release.map(str::to_string),
+    })
+}
+
+/// Package names like `php74-php-cli` → `74`, sorted and unique.
+fn parse_remi_versions(text: &str) -> Vec<String> {
+    let mut versions: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("php")?;
+            let digits = rest.get(0..2)?;
+            let suffix = &rest[2..];
+            if suffix != "-php-cli" || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.to_string())
+        })
+        .collect();
+    versions.sort();
+    versions.dedup();
+    versions
 }
 
 /// Packages the distribution repository provides for the system runtime.
@@ -491,6 +609,18 @@ pub fn install_transactions(
     Ok(transactions)
 }
 
+/// Refuse a version this Fedora release cannot install, before dnf runs.
+pub fn ensure_installable(entry: &PhpCatalogEntry) -> CoreResult<()> {
+    if entry.installable {
+        return Ok(());
+    }
+    let reason = entry
+        .unavailable_reason
+        .clone()
+        .unwrap_or_else(|| format!("{} is not available for this Fedora release", entry.label));
+    Err(CoreError::Unsupported(reason))
+}
+
 /// Packages that install one catalogue entry.
 ///
 /// A Remi version also needs the Remi release RPM the first time, so the
@@ -532,7 +662,14 @@ pub fn install_packages(
 
 /// Every PHP version Servora knows about, installed or not.
 ///
-pub fn catalog(inventory: &PhpInventory) -> Vec<PhpCatalogEntry> {
+/// `availability` is what the Remi repository on this Fedora release actually
+/// builds. A version it no longer builds is still listed (the machine may still
+/// have it installed) but is marked as not installable, which is what stops the
+/// "No match for argument: php74-php-fpm" failure before dnf ever runs.
+pub fn catalog(
+    inventory: &PhpInventory,
+    availability: Option<&RemiAvailability>,
+) -> Vec<PhpCatalogEntry> {
     let mut entries = Vec::new();
 
     let system = inventory
@@ -558,6 +695,8 @@ pub fn catalog(inventory: &PhpInventory) -> Vec<PhpCatalogEntry> {
         pool_ready: system.map(|runtime| runtime.pool_ready).unwrap_or(false),
         command: "sudo dnf install -y php php-fpm".to_string(),
         note: Some("The PHP version Fedora ships, served by `php-fpm.service`.".to_string()),
+        installable: true,
+        unavailable_reason: None,
     });
 
     for version in KNOWN_PHP_VERSIONS {
@@ -569,6 +708,23 @@ pub fn catalog(inventory: &PhpInventory) -> Vec<PhpCatalogEntry> {
             })
         });
         let digits = version.replace('.', "");
+        // Only asked when the repository was readable; an unknown answer keeps
+        // the version installable instead of blocking the user.
+        let unavailable_reason = availability
+            .filter(|available| !available.offers(version))
+            .map(|available| {
+                format!(
+                    "Remi does not build PHP {} for {} — it only offers {}. The {} packages do not exist, so `dnf` answers “No match for argument”.",
+                    version,
+                    available.fedora_label(),
+                    if available.offered_versions().is_empty() {
+                        "no parallel builds".to_string()
+                    } else {
+                        available.offered_versions()
+                    },
+                    format!("php{digits}-php-*")
+                )
+            });
 
         entries.push(PhpCatalogEntry {
             version: version.to_string(),
@@ -586,6 +742,8 @@ pub fn catalog(inventory: &PhpInventory) -> Vec<PhpCatalogEntry> {
                 "Remi package: enable the Remi repository once, then each version ships its own php-fpm unit and pool."
                     .to_string(),
             ),
+            installable: unavailable_reason.is_none(),
+            unavailable_reason,
         });
     }
 
@@ -1496,6 +1654,72 @@ mod tests {
     }
 
     #[test]
+    fn the_catalogue_marks_versions_the_repository_does_not_build() {
+        let root = temp_root("catalog-availability");
+        let inventory = detect(&DetectionPaths {
+            root: root.clone(),
+            phpenv_root: None,
+            runtime_dir: None,
+        });
+        // Fedora 45 reality: Remi only builds 8.2+.
+        let availability = RemiAvailability {
+            versions: vec![
+                "82".into(),
+                "83".into(),
+                "84".into(),
+                "85".into(),
+                "86".into(),
+            ],
+            fedora_release: Some("Fedora release 45 (Forty Five)".into()),
+        };
+
+        let entries = catalog(&inventory, Some(&availability));
+        let v74 = entries.iter().find(|entry| entry.version == "7.4").unwrap();
+        assert!(!v74.installable);
+        let reason = v74.unavailable_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("PHP 7.4"), "{reason}");
+        assert!(reason.contains("Fedora 45"), "{reason}");
+        assert!(reason.contains("8.2, 8.3"), "{reason}");
+        // The guard is what stops the install before dnf runs.
+        assert!(ensure_installable(v74).is_err());
+
+        let v82 = entries.iter().find(|entry| entry.version == "8.2").unwrap();
+        assert!(v82.installable);
+        assert!(v82.unavailable_reason.is_none());
+        assert!(ensure_installable(v82).is_ok());
+
+        // Without an answer from dnf nothing is blocked.
+        let unchecked = catalog(&inventory, None);
+        assert!(unchecked.iter().all(|entry| entry.installable));
+    }
+
+    #[test]
+    fn remi_package_names_are_parsed() {
+        let output = "php82-php-cli\nphp74-php-cli\nphp82-php-cli\nphp-php-cli\nphp8-php-cli\nphpX1-php-cli\n";
+        assert_eq!(parse_remi_versions(output), vec!["74", "82"]);
+        assert!(parse_remi_versions("").is_empty());
+    }
+
+    #[test]
+    fn availability_answers_for_a_version() {
+        let availability = RemiAvailability {
+            versions: vec!["82".into(), "83".into()],
+            fedora_release: Some("Fedora release 45 (Forty Five)".into()),
+        };
+        assert!(availability.offers("8.2"));
+        assert!(availability.offers("8.3"));
+        assert!(!availability.offers("7.4"));
+        assert_eq!(availability.fedora_label(), "Fedora 45");
+        assert_eq!(availability.offered_versions(), "8.2, 8.3");
+
+        let unknown = RemiAvailability {
+            versions: vec![],
+            fedora_release: None,
+        };
+        assert_eq!(unknown.fedora_label(), "this Fedora release");
+    }
+
+    #[test]
     fn the_catalogue_marks_what_is_installed() {
         let root = temp_root("catalog");
         touch(&at(&root, "/usr/lib/systemd/system/php-fpm.service"));
@@ -1507,7 +1731,7 @@ mod tests {
             phpenv_root: None,
             runtime_dir: None,
         });
-        let entries = catalog(&inventory);
+        let entries = catalog(&inventory, None);
 
         // Every known version is listed, whether installed or not.
         assert_eq!(entries.len(), KNOWN_PHP_VERSIONS.len() + 1);
@@ -1551,7 +1775,7 @@ mod tests {
             phpenv_root: None,
             runtime_dir: None,
         });
-        let entries = catalog(&inventory);
+        let entries = catalog(&inventory, None);
         assert_eq!(entries.len(), KNOWN_PHP_VERSIONS.len() + 1);
         assert!(entries
             .iter()
@@ -1617,7 +1841,7 @@ mod tests {
             phpenv_root: None,
             runtime_dir: None,
         });
-        let entries = catalog(&inventory);
+        let entries = catalog(&inventory, None);
 
         let system = entries.iter().find(|e| e.selector == "system").unwrap();
         let system_packages = install_packages(system, true, Some("Fedora release 45")).unwrap();

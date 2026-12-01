@@ -4,6 +4,20 @@ All notable changes to Servora are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-01
+
+### Fixed
+
+- Installing a PHP version Remi no longer builds on this Fedora release (7.4,
+  8.0 and 8.1 on Fedora 45) failed with dnf's raw
+  `No match for argument: php74-php-fpm`. Servora asks the repository itself
+  (`dnf repoquery --available php??-php-cli`, one call, cached for five minutes)
+  which parallel builds exist, marks the rest `installable: false` with the
+  reason, disables their Install button and explains it in the row, and refuses
+  the install before any plan or Polkit prompt is built.
+- `install_php` no longer reaches dnf when the version is unavailable, so the
+  error is a plain sentence instead of a package-name list.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
