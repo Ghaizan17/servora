@@ -181,6 +181,84 @@ impl SystemdClient {
         self.wait_for_settled(service, operation).await
     }
 
+    /// Start (or restart) a PHP-FPM pool unit that is not one of the three
+    /// managed services.
+    ///
+    /// The unit name must come from the detected PHP inventory and is re-checked
+    /// with [`servora_core::php::is_pool_unit`] before it gets here, so this never
+    /// touches an arbitrary unit.
+    pub async fn operate_pool(&self, unit: &str, restart: bool) -> AppResult<PhpPoolStatus> {
+        let path = self.load_unit(unit).await?;
+        let properties = self.unit_properties(&path).await?;
+        let active_state = prop_string(&properties, "ActiveState").unwrap_or_default();
+        let load_state = prop_string(&properties, "LoadState").unwrap_or_else(|| "loaded".into());
+        let description =
+            prop_string(&properties, "Description").unwrap_or_else(|| unit.to_string());
+
+        if load_state == "masked" {
+            return Err(AppError::OperationFailed(
+                unit.to_string(),
+                "the unit is masked and cannot be started".into(),
+            ));
+        }
+        if load_state == "not-found" {
+            return Err(AppError::OperationFailed(
+                unit.to_string(),
+                "the unit is not installed on this system".into(),
+            ));
+        }
+
+        let running = matches!(active_state.as_str(), "active" | "activating" | "reloading");
+        if running && !restart {
+            return Ok(PhpPoolStatus {
+                unit: unit.to_string(),
+                state: active_state,
+                sub_state: prop_string(&properties, "SubState").unwrap_or_default(),
+                description,
+                started: false,
+            });
+        }
+
+        let method = if restart { "RestartUnit" } else { "StartUnit" };
+        self.call_manager(method, &(unit, "replace"), unit).await?;
+
+        let deadline = Instant::now() + TRANSITION_TIMEOUT;
+        loop {
+            let path = self.load_unit(unit).await?;
+            let properties = self.unit_properties(&path).await?;
+            let state = prop_string(&properties, "ActiveState").unwrap_or_default();
+            let sub_state = prop_string(&properties, "SubState").unwrap_or_default();
+            let description =
+                prop_string(&properties, "Description").unwrap_or_else(|| unit.to_string());
+            if state == "active" || state == "failed" || state == "inactive" {
+                if state == "failed" {
+                    return Err(AppError::OperationFailed(
+                        unit.to_string(),
+                        format!(
+                            "the unit entered the failed state ({})",
+                            if sub_state.is_empty() {
+                                "no sub-state"
+                            } else {
+                                sub_state.as_str()
+                            }
+                        ),
+                    ));
+                }
+                return Ok(PhpPoolStatus {
+                    unit: unit.to_string(),
+                    state,
+                    sub_state,
+                    description,
+                    started: true,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(AppError::OperationTimeout(unit.to_string()));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     /// `LoadUnit` returns the object path of a unit, loading it if necessary.
     async fn load_unit(&self, unit: &str) -> AppResult<OwnedObjectPath> {
         self.call_manager("LoadUnit", &(unit,), unit).await
@@ -275,6 +353,18 @@ impl SystemdClient {
 
         Ok(last)
     }
+}
+
+/// Result of starting a PHP-FPM pool that is not a managed service.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhpPoolStatus {
+    pub unit: String,
+    pub state: String,
+    pub sub_state: String,
+    pub description: String,
+    /// False when the unit was already running and nothing was started.
+    pub started: bool,
 }
 
 /// Turn the raw `GetAll` property map into a [`ServiceStatus`].

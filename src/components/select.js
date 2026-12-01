@@ -48,7 +48,7 @@ export function select({
 
   const chevron = document.createElement("span");
   chevron.className = "select-chevron";
-  chevron.innerHTML = icons.chevron(12);
+  chevron.innerHTML = icons.chevron(14);
 
   trigger.append(label, chevron);
 
@@ -67,7 +67,7 @@ export function select({
     item.dataset.value = option.value;
     item.setAttribute("role", "option");
     item.setAttribute("aria-selected", "false");
-    item.innerHTML = `<span class="truncate">${escapeHtml(option.label)}</span><span class="select-check">${icons.check(12)}</span>`;
+    item.innerHTML = `<span class="truncate">${escapeHtml(option.label)}</span><span class="select-check">${icons.check(14)}</span>`;
     menu.append(item);
     return item;
   });

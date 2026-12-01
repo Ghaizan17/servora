@@ -3,6 +3,7 @@
 //! Library entry point. `main.rs` only calls [`run`] so the whole application
 //! can be exercised from tests.
 
+pub mod close;
 pub mod commands;
 
 /// Re-exported so downstream users (including integration tests) see exactly
@@ -13,6 +14,7 @@ pub mod models;
 pub mod services;
 pub mod state;
 pub mod tray;
+pub mod window;
 
 use tauri::{Manager, WindowEvent};
 
@@ -48,8 +50,27 @@ pub fn run() {
             commands::settings::get_authorization_info,
             commands::settings::get_settings_limits,
             commands::settings::reload_app_settings,
+            commands::settings::apply_font_scale,
+            commands::settings::get_helper_status,
+            commands::settings::update_helper,
+            // Application lifecycle
+            commands::app::quit_app,
+            commands::app::hide_to_tray,
+            commands::app::get_system_resources,
+            commands::app::get_fullscreen,
+            commands::app::set_fullscreen,
+            commands::app::toggle_fullscreen,
             // Website manager
             commands::site::get_websites,
+            commands::site::get_php_runtimes,
+            commands::site::get_php_runtime_details,
+            commands::site::apply_global_php_version,
+            commands::site::set_website_php_version,
+            commands::site::install_php_extensions,
+            commands::site::remove_php_version,
+            commands::site::php_pool_recipe,
+            commands::site::start_php_pool,
+            commands::site::install_php_version,
             commands::site::get_website,
             commands::site::get_website_history,
             commands::site::get_virtualhost_status,
@@ -60,6 +81,8 @@ pub fn run() {
             commands::site::create_website,
             commands::site::update_website,
             commands::site::rename_website,
+            commands::site::get_website_env,
+            commands::site::open_site_folder,
             commands::site::remove_website,
             commands::site::get_managed_domains,
             commands::site::preview_siteforge_migration,
@@ -72,6 +95,15 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            services::progress::init(handle.clone());
+            // The text scale lives in the settings, so it is restored before the
+            // window is shown instead of after the first paint.
+            let scale = app.state::<AppState>().settings().font_scale_percent;
+            if let Some(window) = handle.get_webview_window("main") {
+                if let Err(err) = window.set_zoom(f64::from(scale) / 100.0) {
+                    services::logging::warn(&format!("text scale could not be applied: {err}"));
+                }
+            }
             if let Err(err) = tray::setup(&handle) {
                 services::logging::warn(&format!("tray icon unavailable on this desktop: {err}"));
             }
@@ -83,16 +115,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let minimize_to_tray = app.state::<AppState>().settings().minimize_to_tray;
-                if minimize_to_tray {
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    // The prompt decides what happens; the window stays open until
+                    // the user answers (or the setting is off).
                     api.prevent_close();
-                    let _ = window.hide();
-                    services::logging::info("window hidden to tray; services left running");
-                } else {
-                    services::logging::info("window closed; services left running");
+                    close::on_window_close(window.app_handle());
                 }
+                WindowEvent::Resized(_) => {
+                    // A fullscreen transition ends with a resize, and the window
+                    // manager can enter or leave it without the UI asking, so the
+                    // real flag is read back and pushed to the frontend.
+                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                        window::emit_state(&webview);
+                    }
+                }
+                _ => {}
             }
         });
 

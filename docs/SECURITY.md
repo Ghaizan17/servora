@@ -10,6 +10,7 @@ executes a command that the user or the UI can compose.
 | --- | --- | --- |
 | Service start / stop / restart | systemd + Polkit (`org.freedesktop.systemd1.manage-units`) | Direct D-Bus call, `MethodFlags::AllowInteractiveAuth` |
 | Website files under `/etc` | `pkexec` + Polkit (`dev.servora.app.manage-sites`) → `servora-helper` | Plan-based, path-restricted |
+| PHP package install | `pkexec` + Polkit → `servora-helper` → `dnf install -y` | Package allowlist, plan-based |
 | Everything under `$HOME` | The desktop user | Metadata, backups, logs |
 
 There is no setuid binary, no setcap binary, no root daemon and no privileged
@@ -34,6 +35,9 @@ What it refuses:
   a direct child of `/etc/httpd/conf.d`;
 * any path containing `..`;
 * any argument other than `--apply-plan` or `--version`;
+* an `InstallPackages` step whose packages are not `php`, `php-fpm`,
+  `dnf-plugins-core`, `phpNN-php-fpm`, `phpNN-php-cli` or the Remi release RPM URL
+  (`https://rpms.remirepo.net/fedora/remi-release-NN.rpm`);
 * `SERVORA_TEST_ROOT` — the helper always uses the real system paths, so an
   environment variable cannot redirect a root write.
 
@@ -41,9 +45,11 @@ What it cannot do:
 
 * there is no shell, no `sh -c`, no `eval`;
 * the only programs it may run are `setfacl`, `getfacl`, `semanage`,
-  `restorecon`, `apachectl` and `systemctl`, each with a fixed argument vector
+  `restorecon`, `apachectl`, `systemctl` and `dnf`, each with an argument vector
   built in `servora-core`;
-* it cannot start a service outside the three managed units.
+* `dnf` is only ever invoked as `dnf install -y <allowlisted packages>`;
+* it cannot start a service outside the three managed units (plus the php-fpm
+  pool unit of a detected PHP version, `phpXY-php-fpm.service`).
 
 ## Input validation
 
@@ -88,7 +94,9 @@ running server keeps its last known-good configuration.
 
 * It does not store passwords or Polkit results; `auth_admin_keep` caching is
   owned by polkitd, not by Servora.
-* It does not open network connections.
+* The GUI itself opens no network connection. `dnf`, launched by the helper for
+  an explicitly requested PHP install, downloads from the repositories the user
+  already configured.
 * It does not read `/etc/shadow`, SSH keys or any file outside the set above.
 * It does not accept arbitrary commands, unit names or paths over IPC.
 * It does not delete project directories, databases or backups when a website is

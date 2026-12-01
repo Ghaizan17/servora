@@ -13,6 +13,7 @@ use crate::domain::DomainName;
 use crate::errors::CoreResult;
 use crate::hosts::{HostsFile, HostsState, DEFAULT_LOCAL_IP};
 use crate::permissions::AclEntry;
+use crate::php::PhpCatalogEntry;
 use crate::plan::{Plan, Step, StepAction};
 use crate::selinux::{FcontextRule, SelinuxMode};
 use crate::storage::Paths;
@@ -26,6 +27,9 @@ pub struct SiteContext {
     pub apache_user: String,
     pub home: PathBuf,
     pub php_fpm_socket: Option<String>,
+    /// PHP runtime selector recorded in the VirtualHost marker (site choice,
+    /// global setting or the runtime in effect). `None` leaves the marker out.
+    pub php_version: Option<String>,
     pub selinux: SelinuxMode,
     /// Current contents of `/etc/hosts`.
     pub hosts_text: String,
@@ -168,6 +172,70 @@ fn selinux_steps(project: &Path, ctx: &SiteContext) -> CoreResult<Vec<Step>> {
     ])
 }
 
+/// Plan that installs one catalogue version.
+///
+/// The helper runs `dnf install -y` with exactly these packages; each name has
+/// already passed `php::is_allowed_package`. Nothing is written to `/etc`.
+pub fn install_php_plan(
+    entry: &PhpCatalogEntry,
+    remi_configured: bool,
+    fedora_release: Option<&str>,
+) -> CoreResult<Plan> {
+    let transactions = crate::php::install_transactions(entry, remi_configured, fedora_release)?;
+
+    let mut plan = Plan::new("install-php", None);
+    for (index, (packages, enable_repos)) in transactions.into_iter().enumerate() {
+        let id = if index == 0
+            && enable_repos.is_empty()
+            && packages.len() == 2
+            && packages.iter().any(|package| package.ends_with(".rpm"))
+        {
+            "install-repository"
+        } else {
+            "install-packages"
+        };
+        let mut command = String::from("dnf install -y");
+        for repo in &enable_repos {
+            command.push_str(&format!(" --enablerepo={repo}"));
+        }
+        command.push(' ');
+        command.push_str(&packages.join(" "));
+
+        plan = plan.push(Step::new(
+            format!("{id}-{index}"),
+            command,
+            StepAction::InstallPackages {
+                packages,
+                enable_repos,
+                label: entry.label.clone(),
+            },
+        ));
+    }
+    Ok(plan)
+}
+
+/// Plan for removing one PHP version again.
+///
+/// `run` must stop the pool first; dnf refuses to remove a running package's
+/// files cleanly.
+pub fn remove_php_plan(runtime: &crate::php::PhpRuntime) -> CoreResult<Plan> {
+    let packages = crate::php::removal_packages(runtime);
+    if packages.is_empty() {
+        return Err(crate::errors::CoreError::Unsupported(format!(
+            "{} has no removable packages",
+            runtime.label
+        )));
+    }
+    Ok(Plan::new("remove-php", None).push(Step::new(
+        "remove-packages-0",
+        format!("dnf remove -y {}", packages.join(" ")),
+        StepAction::RemovePackages {
+            packages,
+            label: runtime.label.clone(),
+        },
+    )))
+}
+
 /// Plan for creating a website.
 pub fn create_plan(resolved: &ResolvedWebsite, ctx: &SiteContext) -> CoreResult<Plan> {
     let config_path = ctx.config_path(&resolved.domain);
@@ -180,6 +248,10 @@ pub fn create_plan(resolved: &ResolvedWebsite, ctx: &SiteContext) -> CoreResult<
         document_root: resolved.document_root.clone(),
         project_type: resolved.project_type,
         php_fpm_socket: ctx.php_fpm_socket.clone(),
+        php_version: resolved
+            .php_version
+            .clone()
+            .or_else(|| ctx.php_version.clone()),
     };
     let rendered = virtualhost::render(&spec);
     virtualhost::validate(&rendered, &resolved.domain)?;
@@ -248,6 +320,10 @@ pub fn update_plan(
         document_root: resolved.document_root.clone(),
         project_type: resolved.project_type,
         php_fpm_socket: ctx.php_fpm_socket.clone(),
+        php_version: resolved
+            .php_version
+            .clone()
+            .or_else(|| ctx.php_version.clone()),
     };
     let rendered = virtualhost::render(&spec);
     virtualhost::validate(&rendered, &resolved.domain)?;
@@ -509,6 +585,7 @@ mod tests {
             apache_user: "apache".into(),
             home: paths.data_dir.parent().unwrap().to_path_buf(),
             php_fpm_socket: None,
+            php_version: None,
             selinux: SelinuxMode::Permissive,
             hosts_text: fs::read_to_string(&paths.hosts_file).unwrap(),
             existing_config: existing.map(str::to_string),
@@ -524,7 +601,51 @@ mod tests {
             project_path: project.canonicalize().unwrap(),
             document_root: project.canonicalize().unwrap().join("public"),
             project_type: ProjectType::Laravel,
+            php_version: None,
         }
+    }
+
+    #[test]
+    fn create_plan_writes_the_selected_php_runtime() {
+        let paths = root("php");
+        let project = laravel(&paths);
+        let mut ctx = context(&paths, &project, None);
+        ctx.php_fpm_socket = Some("/run/php-fpm/php82-www.sock".into());
+        ctx.php_version = Some("remi-8.2".into());
+
+        // Pinned per website.
+        let mut site = resolved(&project, "site", "site.test");
+        site.php_version = Some("remi-8.2".into());
+        let plan = create_plan(&site, &ctx).unwrap();
+        let config = plan
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                StepAction::WriteFile {
+                    label, contents, ..
+                } if label == "vhost" => Some(contents),
+                _ => None,
+            })
+            .expect("the plan writes a VirtualHost");
+        assert!(config.contains("# php: remi-8.2"), "{config}");
+        assert!(config.contains("proxy:unix:/run/php-fpm/php82-www.sock|fcgi://localhost"));
+
+        // Following the global runtime uses the context runtime instead.
+        let unpinned = resolved(&project, "site2", "site2.test");
+        let plan = create_plan(&unpinned, &ctx).unwrap();
+        let config = plan
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                StepAction::WriteFile {
+                    label, contents, ..
+                } if label == "vhost" => Some(contents),
+                _ => None,
+            })
+            .expect("the plan writes a VirtualHost");
+        assert!(config.contains("# php: remi-8.2"), "{config}");
+
+        fs::remove_dir_all(paths.data_dir.parent().unwrap()).ok();
     }
 
     #[test]
@@ -596,6 +717,7 @@ mod tests {
                 document_root: project.join("public"),
                 project_type: ProjectType::Laravel,
                 php_fpm_socket: None,
+                php_version: None,
             }),
         )
         .unwrap();
@@ -608,6 +730,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: project.join("public").display().to_string(),
             project_type: ProjectType::Laravel,
+            php_version: None,
             origin: Some(WebsiteOrigin::Created),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -648,6 +771,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: project.join("public").display().to_string(),
             project_type: ProjectType::Laravel,
+            php_version: None,
             origin: Some(WebsiteOrigin::Created),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -682,6 +806,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: project.join("public").display().to_string(),
             project_type: ProjectType::Laravel,
+            php_version: None,
             origin: Some(WebsiteOrigin::Created),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -737,6 +862,7 @@ mod tests {
                 project_path: website.project_path.display().to_string(),
                 document_root: website.document_root.display().to_string(),
                 project_type: website.project_type,
+                php_version: None,
                 origin: Some(WebsiteOrigin::Created),
                 created_at_ms: 1,
                 updated_at_ms: 1,
@@ -786,6 +912,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: project.join("public").display().to_string(),
             project_type: ProjectType::Laravel,
+            php_version: None,
             origin: Some(WebsiteOrigin::Created),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -803,6 +930,7 @@ mod tests {
             document_root: project.join("public"),
             project_type: inspection.project_type,
             php_fpm_socket: None,
+            php_version: None,
         });
         fs::write(paths.apache_conf_dir.join("site.test.conf"), &rendered).unwrap();
 

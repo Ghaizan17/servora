@@ -73,7 +73,7 @@ export function openMigrationDialog({ onImported }) {
 
   const importButton = modal.buttons[modal.buttons.length - 1];
 
-  body.innerHTML = `<div class="flex items-center gap-2 py-6 text-[12.5px] text-muted">${inlineSpinner(15)} Scanning Apache and the hosts file…</div>`;
+  body.innerHTML = `<div class="flex items-center justify-center gap-2 py-6 text-[12.5px] text-muted">${inlineSpinner(15)} Scanning Apache and the hosts file…</div>`;
 
   api
     .previewMigration()

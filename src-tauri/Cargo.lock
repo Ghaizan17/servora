@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "servora"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "log",
  "serde",
@@ -3389,8 +3389,9 @@ dependencies = [
 
 [[package]]
 name = "servora-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3398,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "servora-helper"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

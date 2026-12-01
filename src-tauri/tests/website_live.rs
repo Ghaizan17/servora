@@ -66,6 +66,7 @@ fn create_then_remove_a_website_on_the_live_system() {
         project_path: project.display().to_string(),
         document_root: None,
         project_type: None,
+        php_version: None,
     };
 
     let report = runtime

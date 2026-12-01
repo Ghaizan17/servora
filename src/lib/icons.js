@@ -1,7 +1,7 @@
-/** Inline SVG icons (stroke based, 1.6px, currentColor). */
+/** Inline SVG icons (stroke based, 1.5px, currentColor). */
 
 function svg(paths, size = 16) {
-  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 }
 
 export const icons = {
@@ -79,4 +79,15 @@ export const icons = {
     svg('<path d="M12 4v10"/><path d="m8 11 4 4 4-4"/><path d="M5 19h14"/>', size),
   x: (size) => svg('<path d="M6 6l12 12"/><path d="M18 6 6 18"/>', size),
   chevron: (size) => svg('<path d="m6 9 6 6 6-6"/>', size),
+  code: (size) => svg('<path d="m9 8-5 4 5 4"/><path d="m15 8 5 4-5 4"/>', size),
+  expand: (size) =>
+    svg(
+      '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+      size,
+    ),
+  collapse: (size) =>
+    svg(
+      '<path d="M3 8h3a2 2 0 0 0 2-2V3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/>',
+      size,
+    ),
 };

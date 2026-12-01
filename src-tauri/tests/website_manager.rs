@@ -177,6 +177,7 @@ fn creating_a_website_without_the_helper_fails_without_writing() {
         project_path: project.display().to_string(),
         document_root: Some(project.display().to_string()),
         project_type: Some("php".into()),
+        php_version: None,
     };
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -192,4 +193,79 @@ fn creating_a_website_without_the_helper_fails_without_writing() {
         .unwrap()
         .iter()
         .any(|view| view.website.name == "servora-readonly-probe"));
+}
+
+#[test]
+fn env_view_reports_the_dot_env_without_writing_it() {
+    let service = site_service();
+    for view in service.views().expect("the website list must be readable") {
+        let env = service
+            .env_view(&view.website.id)
+            .expect("the .env must be inspectable");
+
+        assert_eq!(
+            env["path"].as_str(),
+            Some(format!("{}/.env", view.website.project_path).as_str())
+        );
+        assert_eq!(
+            env["suggested"].as_str(),
+            Some(format!("http://{}", view.website.domain).as_str())
+        );
+        assert!(env["exists"].is_boolean());
+        assert!(env["readable"].is_boolean());
+        if env["readable"] == serde_json::Value::Bool(true) {
+            // Either a value or `null`; never a write, never an error.
+            assert!(env["appUrl"].is_string() || env["appUrl"].is_null());
+        }
+    }
+}
+
+#[test]
+fn php_runtime_details_come_from_the_binary() {
+    let service = site_service();
+    let info = service.php_info();
+    let Some(runtime) = info
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.binary.is_some())
+    else {
+        eprintln!("no PHP CLI on this machine; nothing to read");
+        return;
+    };
+    let binary = std::path::PathBuf::from(runtime.binary.clone().unwrap());
+    let details = servora_lib::servora_core::php::runtime_details(&binary)
+        .expect("the build must report its modules");
+
+    assert_eq!(details.binary, binary.display().to_string());
+    assert!(
+        !details.extensions.is_empty(),
+        "php -m reported no modules for {binary:?}"
+    );
+    // Every reported setting is a real `ini_get` value, never an empty string.
+    for setting in &details.settings {
+        assert!(servora_lib::servora_core::php::INI_KEYS.contains(&setting.key.as_str()));
+        assert!(!setting.value.is_empty());
+    }
+}
+
+#[test]
+fn disk_figures_follow_the_servora_data_directory() {
+    let paths = servora_lib::servora_core::storage::Paths::system();
+    let resources = servora_lib::servora_core::resources::read(&paths.data_dir);
+    eprintln!(
+        "data dir {} → mount {}, {}% used",
+        resources.disk_path, resources.disk_mount, resources.disk_used_percent
+    );
+
+    assert_eq!(resources.disk_path, paths.data_dir.display().to_string());
+    assert!(resources.disk_total_kb > 0, "statvfs must report the disk");
+    // The mount point must be a directory the measured path lives under.
+    assert!(
+        resources
+            .disk_path
+            .starts_with(resources.disk_mount.trim_end_matches('/')),
+        "{} is not under {}",
+        resources.disk_path,
+        resources.disk_mount
+    );
 }

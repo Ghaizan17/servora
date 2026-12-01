@@ -2,18 +2,21 @@
  * Tiny observable store for the things several pages need: settings and the
  * last known service snapshot. No framework, just callbacks.
  */
-import { api } from "./ipc.js";
+import { api, isTauri } from "./ipc.js";
 
 const listeners = new Set();
 
 const state = {
   settings: {
     theme: "dark",
+    fontScalePercent: 100,
     autoRefresh: true,
     refreshIntervalMs: 3000,
     minimizeToTray: true,
     startMinimized: false,
     showNotifications: true,
+    confirmOnClose: true,
+    phpVersion: null,
     logLineLimit: 300,
   },
   loaded: false,
@@ -48,12 +51,32 @@ export function applyTheme(theme) {
   document.documentElement.style.colorScheme = resolved;
 }
 
+/**
+ * Enlarge or shrink the whole interface.
+ *
+ * Inside the desktop shell this is the native webview zoom, so padding and
+ * icons grow with the text instead of being left behind. The design harness has
+ * no native zoom, so it falls back to CSS `zoom` and still previews the effect.
+ */
+export function applyFontScale(percent) {
+  const value = Number(percent);
+  const safe = Number.isFinite(value) && value > 0 ? value : 100;
+  if (!isTauri()) {
+    document.body.style.zoom = String(safe / 100);
+    return;
+  }
+  api.applyFontScale(safe).catch((error) => {
+    console.warn("could not apply the text scale", error);
+  });
+}
+
 export async function loadSettings() {
   try {
     const settings = await api.getSettings();
     state.settings = { ...state.settings, ...settings };
     state.loaded = true;
     applyTheme(state.settings.theme);
+    applyFontScale(state.settings.fontScalePercent);
   } catch (error) {
     console.warn("could not load settings", error);
   }
@@ -67,6 +90,7 @@ export async function saveSettings(patch) {
   state.settings = { ...state.settings, ...saved };
   state.loaded = true;
   applyTheme(state.settings.theme);
+  applyFontScale(state.settings.fontScalePercent);
   emit();
   return getSettings();
 }

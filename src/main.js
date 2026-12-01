@@ -6,17 +6,21 @@
  * navigation, the theme and the "outside the desktop shell" fallback.
  */
 import "./styles/app.css";
-import { api, isTauri } from "./lib/ipc.js";
+import { api, isTauri, onFullscreen } from "./lib/ipc.js";
 import { icons } from "./lib/icons.js";
 import { applyTheme, getSettings, loadSettings } from "./lib/store.js";
 import { Dashboard } from "./pages/Dashboard.js";
 import { Websites } from "./pages/Websites.js";
 import { Domains } from "./pages/Domains.js";
+import { Php } from "./pages/Php.js";
 import { Logs } from "./pages/Logs.js";
 import { Diagnostics } from "./pages/Diagnostics.js";
 import { Settings } from "./pages/Settings.js";
 import { About } from "./pages/About.js";
 import { toastError } from "./components/toast.js";
+import { initClosePrompt } from "./components/closeDialog.js";
+import { installShortcuts, openPalette } from "./components/commandPalette.js";
+import { saveSettings } from "./lib/store.js";
 import { placeholder } from "./components/ui.js";
 import { escapeHtml } from "./lib/format.js";
 
@@ -44,6 +48,14 @@ const ROUTES = [
     subtitle: "Local domains and the hosts file Servora manages.",
     icon: icons.external,
     create: Domains,
+  },
+  {
+    id: "php",
+    label: "PHP",
+    group: "Workspace",
+    subtitle: "Runtimes and the version each project uses.",
+    icon: icons.code,
+    create: Php,
   },
   {
     id: "logs",
@@ -85,37 +97,38 @@ function buildShell() {
   const app = document.getElementById("app");
   app.innerHTML = `
     <div class="flex h-screen overflow-hidden">
-      <aside class="flex w-[212px] flex-none flex-col gap-4 border-r border-line bg-panel/50 px-3 py-4">
-        <div class="flex items-center gap-2.5 px-1">
-          <img src="/favicon.png" alt="" class="h-9 w-9 rounded-xl border border-line object-cover" />
+      <aside class="flex w-[212px] flex-none flex-col border-r border-line bg-panel/50 px-3 py-4">
+        <div class="flex items-center gap-2.5 px-3">
+          <img src="/favicon.png" alt="" class="h-9 w-9 rounded-[10px] border border-line object-cover" />
           <div class="min-w-0">
-            <p class="text-[15px] font-semibold leading-tight tracking-tight text-ink">Servora</p>
-            <p class="truncate text-[10.5px] uppercase tracking-[0.14em] text-muted">Environment</p>
+            <p class="truncate text-[15px] font-semibold leading-tight text-ink">Servora</p>
+            <p class="truncate text-[11px] leading-tight text-muted">Environment</p>
           </div>
         </div>
 
-        <nav class="flex flex-col gap-1" aria-label="Main navigation">
+        <nav class="mt-5 flex flex-col gap-0.5" aria-label="Main navigation">
           ${NAV_GROUPS.map(
             (group) => `
-            <p class="mt-2 px-3 pb-1 text-[10px] font-semibold tracking-[0.14em] text-muted uppercase">${group}</p>
+            <p class="nav-group-label">${group}</p>
             ${ROUTES.filter((route) => route.group === group)
               .map(
                 (route) => `
               <button class="nav-item" data-route="${route.id}" title="${escapeHtml(route.subtitle)}">
                 ${route.icon(16)}
-                <span>${route.label}</span>
+                <span class="truncate">${route.label}</span>
+                <span class="nav-shortcut" aria-hidden="true">${ROUTES.indexOf(route) + 1}</span>
               </button>`,
               )
               .join("")}`,
           ).join("")}
         </nav>
 
-        <div class="mt-auto flex flex-col gap-2 px-1 text-[11px] text-muted">
+        <div class="mt-auto flex flex-col gap-1 px-3 text-[11px] text-muted">
           <div class="flex items-center gap-2">
-            <span data-role="connection-dot" class="dot"></span>
-            <span data-role="connection">connecting…</span>
+            <span data-role="connection-dot" class="dot size-1.5"></span>
+            <span data-role="connection" class="truncate">connecting…</span>
           </div>
-          <p data-role="version">Servora</p>
+          <p data-role="version" class="truncate font-mono text-[11px]">Servora</p>
         </div>
       </aside>
 
@@ -126,7 +139,12 @@ function buildShell() {
             <p data-role="subtitle" class="truncate text-[12px] text-muted"></p>
           </div>
           <div class="flex items-center gap-2">
-            <span data-role="header-badge" class="badge state-inactive"><span class="dot"></span><span data-role="header-state">checking</span></span>
+            <button data-role="palette" class="btn btn-sm btn-ghost gap-2 text-muted" title="Search pages and actions (Ctrl K)">
+              ${icons.search(14)}<span class="hidden md:inline">Search</span><span class="kbd hidden md:inline-flex">Ctrl K</span>
+            </button>
+            <button data-role="fullscreen" class="btn btn-sm btn-ghost h-7 w-7 px-0 text-muted" aria-pressed="false" title="Fullscreen (F11)" aria-label="Toggle fullscreen">
+              <span data-role="fullscreen-icon">${icons.expand(14)}</span>
+            </button>
           </div>
         </header>
         <div data-role="view" class="flex min-h-0 flex-1 flex-col px-5 py-4"></div>
@@ -145,13 +163,14 @@ function buildShell() {
     view: app.querySelector('[data-role="view"]'),
     title: app.querySelector('[data-role="title"]'),
     subtitle: app.querySelector('[data-role="subtitle"]'),
-    headerBadge: app.querySelector('[data-role="header-badge"]'),
-    headerState: app.querySelector('[data-role="header-state"]'),
     connection: app.querySelector('[data-role="connection"]'),
     connectionDot: app.querySelector('[data-role="connection-dot"]'),
     version: app.querySelector('[data-role="version"]'),
     unsupported: app.querySelector('[data-role="unsupported"]'),
     unsupportedMessage: app.querySelector('[data-role="unsupported-message"]'),
+    palette: app.querySelector('[data-role="palette"]'),
+    fullscreen: app.querySelector('[data-role="fullscreen"]'),
+    fullscreenIcon: app.querySelector('[data-role="fullscreen-icon"]'),
     navButtons: [...app.querySelectorAll("[data-route]")],
   };
 }
@@ -160,9 +179,12 @@ async function main() {
   const shell = buildShell();
   let current = null;
 
-  function activate(routeId) {
+  function activate(routeId, { force = false } = {}) {
     const route = ROUTES.find((candidate) => candidate.id === routeId) ?? ROUTES[0];
-    if (current?.route.id === route.id) return;
+    if (!force && current?.route.id === route.id) {
+      window.dispatchEvent(new CustomEvent("servora:refresh"));
+      return;
+    }
 
     // `unmount` is optional: pages without timers or pollers do not define it.
     try {
@@ -204,8 +226,133 @@ async function main() {
     if (location.hash !== `#${route.id}`) location.hash = route.id;
   }
 
+  /** Commands the palette offers: the active page's own, plus navigation and view. */
+  function paletteActions() {
+    const routeActions = ROUTES.map((route, index) => ({
+      label: route.label,
+      hint: `${route.subtitle} · Ctrl ${index + 1}`,
+      group: "Go to",
+      icon: route.icon,
+      run: () => activate(route.id),
+    }));
+
+    const settings = getSettings();
+    const nextTheme =
+      settings.theme === "dark" ? "light" : settings.theme === "light" ? "system" : "dark";
+    const viewActions = [
+      {
+        label: "Reload this page",
+        hint: "Re-read the data the current page shows · F5",
+        group: "View",
+        icon: icons.refresh,
+        run: () => activate(current?.route.id ?? "dashboard", { force: true }),
+      },
+      {
+        label: `Theme: switch to ${nextTheme}`,
+        hint: `Currently ${settings.theme}`,
+        group: "View",
+        icon: icons.settings,
+        run: async () => {
+          try {
+            await saveSettings({ theme: nextTheme });
+          } catch (error) {
+            toastError(error, "Could not change the theme");
+          }
+        },
+      },
+      {
+        label: fullscreen ? "Leave fullscreen" : "Enter fullscreen",
+        hint: "F11 · also in the View menu",
+        group: "View",
+        icon: fullscreen ? icons.collapse : icons.expand,
+        run: () => toggleFullscreen(),
+      },
+    ];
+
+    let pageActions = [];
+    try {
+      pageActions = current?.page.commands?.() ?? [];
+    } catch (error) {
+      console.error("could not collect page commands", error);
+    }
+
+    return [...pageActions, ...routeActions, ...viewActions];
+  }
+
+  function showPalette() {
+    openPalette({ actions: paletteActions() });
+  }
+
+  // ------------------------------------------------------------- fullscreen
+
+  // The native window is the only source of truth: the flag below is whatever
+  // the window reported last, never what the UI hopes happened.
+  let fullscreen = false;
+
+  function renderFullscreen(next) {
+    fullscreen = Boolean(next);
+    shell.fullscreen.setAttribute("aria-pressed", String(fullscreen));
+    shell.fullscreen.classList.toggle("text-accent", fullscreen);
+    shell.fullscreen.title = fullscreen ? "Leave fullscreen (F11)" : "Fullscreen (F11)";
+    shell.fullscreenIcon.innerHTML = fullscreen ? icons.collapse(14) : icons.expand(14);
+  }
+
+  async function toggleFullscreen() {
+    if (!isTauri()) return;
+    try {
+      renderFullscreen(await api.toggleFullscreen());
+    } catch (error) {
+      toastError(error, "Fullscreen could not be changed");
+    }
+  }
+
+  async function syncFullscreen() {
+    if (!isTauri()) return;
+    try {
+      renderFullscreen(await api.getFullscreen());
+    } catch {
+      // A window without fullscreen support simply stays in windowed mode.
+      renderFullscreen(false);
+    }
+  }
+
+  /** True while a dialog or the palette wants Escape for itself. */
+  function overlayOpen() {
+    const modalLayer = document.getElementById("servora-modal-layer");
+    return Boolean(
+      modalLayer?.childElementCount ||
+        document.querySelector('[aria-label="Command palette"]'),
+    );
+  }
+
   shell.navButtons.forEach((button) => {
     button.addEventListener("click", () => activate(button.dataset.route));
+  });
+  shell.palette.addEventListener("click", () => showPalette());
+  shell.fullscreen.addEventListener("click", () => toggleFullscreen());
+  installShortcuts({ routes: ROUTES, activate: (id) => activate(id), openPalette: showPalette });
+
+  // Fullscreen keys live here, once: F11 toggles, Escape leaves it only when no
+  // dialog or palette is waiting for the same key. A second listener would
+  // toggle twice and leave the window unchanged.
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "F11") {
+      event.preventDefault();
+      toggleFullscreen();
+      return;
+    }
+    if (event.key === "Escape" && fullscreen && !overlayOpen()) {
+      event.preventDefault();
+      toggleFullscreen();
+    }
+  });
+
+  // The window reports its own transitions (menu entry, window manager, F11).
+  onFullscreen((next) => renderFullscreen(next));
+
+  // Pages listen for this to re-read their data; the palette and F5 both use it.
+  window.addEventListener("servora:refresh", () => {
+    current?.page.refresh?.();
   });
 
   window.addEventListener("hashchange", () => {
@@ -215,6 +362,9 @@ async function main() {
 
   await loadSettings();
   applyTheme(getSettings().theme);
+
+  // Ask before the window closes; the backend keeps it open and waits.
+  initClosePrompt();
 
   activate(ROUTES.some((r) => r.id === location.hash.replace("#", ""))
     ? location.hash.replace("#", "")
@@ -234,21 +384,23 @@ async function main() {
     toastError(error, "Could not read application info");
   }
 
-  // Lightweight connection indicator driven by the same status command.
+  // Lightweight connection indicator, one wording, one place: the rail footer.
   async function updateConnection() {
     try {
       const response = await api.getServicesStatus();
+      // `error` means systemd itself is unreachable: that is a failure, not an
+      // idle environment, so the dot is red rather than grey.
       const reachable = !response.error;
+      const running = Number(response.running ?? 0);
+      const total = Number(response.total ?? 0);
       shell.connection.textContent = reachable
-        ? `${response.running}/${response.total} running`
+        ? `${running} of ${total} running`
         : "systemd offline";
-      shell.connectionDot.style.backgroundColor = reachable
-        ? "var(--color-ok)"
-        : "var(--color-err)";
-      shell.headerBadge.className = `badge ${reachable ? "state-active" : "state-failed"}`;
-      shell.headerState.textContent = reachable
-        ? `${response.running}/${response.total} active`
-        : "systemd offline";
+      shell.connectionDot.style.backgroundColor = !reachable
+        ? "var(--color-err)"
+        : running > 0
+          ? "var(--color-ok)"
+          : "var(--color-muted)";
     } catch {
       shell.connection.textContent = "backend offline";
       shell.connectionDot.style.backgroundColor = "var(--color-err)";
@@ -257,6 +409,10 @@ async function main() {
 
   updateConnection();
   window.setInterval(updateConnection, 5000);
+
+  // Read the real window state once at start (the window manager may have
+  // restored a fullscreen session, or the menu may have been used already).
+  syncFullscreen();
 }
 
 main().catch((error) => {

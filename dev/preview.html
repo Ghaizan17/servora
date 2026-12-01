@@ -77,7 +77,10 @@
         minimizeToTray: true,
         startMinimized: false,
         showNotifications: true,
+        confirmOnClose: true,
+        phpVersion: null,
         logLineLimit: 300,
+        fontScalePercent: 100,
       };
 
       const logs = Array.from({ length: 40 }, (_, index) => {
@@ -133,6 +136,7 @@
           createdAtMs: Date.now() - 86400000 * 12,
           updatedAtMs: Date.now() - 3600000 * 5,
           url: "http://e-perpus-skenda.com/",
+          phpVersion: "remi-8.2",
           state: "live",
           status: siteStatus,
         },
@@ -179,6 +183,9 @@
       ];
 
       const scenario = new URLSearchParams(location.search).get("scenario") || "";
+      // `?slowlogs=<ms>` holds every journal read open so the Logs loading state
+      // can be inspected or screenshotted (default 1800ms).
+      const slowLogs = Number(new URLSearchParams(location.search).get("slowlogs") || 0);
 
       function degraded() {
         return services.map((service) => ({
@@ -187,6 +194,207 @@
           subState: "",
           installed: false,
         }));
+      }
+
+      // PHP runtimes as the Rust core reports them. `?php=none` hides the pool
+      // so the "no php-fpm running" path can be checked.
+      const phpParam = new URLSearchParams(location.search).get("php");
+      const phpDisabled = phpParam === "none";
+      const phpMissing = phpParam === "missing";
+      // `?helper=outdated` shows the helper-update banner on the PHP page.
+      let helperOutdated = new URLSearchParams(location.search).get("helper") === "outdated";
+      // Selectors installed through the UI mock, so the demo shows the result.
+      const demoInstalled = new Set();
+
+      // Catalogue of every version Servora knows about, as `php::catalog` builds it.
+      function phpCatalog(runtimes) {
+        const known = ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"];
+        const system = runtimes.find((runtime) => runtime.source === "system");
+        const entries = [
+          {
+            version: "system",
+            selector: "system",
+            label: "Distribution PHP",
+            installed: Boolean(system),
+            installedVersion: system?.version ?? null,
+            runtimeId: system?.id ?? null,
+            unit: "php-fpm.service",
+            poolReady: Boolean(system?.poolReady),
+            command: "sudo dnf install -y php php-fpm",
+            note: "The PHP version Fedora ships, served by php-fpm.service.",
+          },
+        ];
+        for (const version of known) {
+          const selector = `remi-${version}`;
+          const runtime = runtimes.find((candidate) => candidate.id === selector);
+          const digits = version.replace(".", "");
+          entries.push({
+            version,
+            selector,
+            label: `PHP ${version}`,
+            installed: Boolean(runtime),
+            installedVersion: runtime?.version ?? null,
+            runtimeId: runtime?.id ?? null,
+            unit: runtime?.unit ?? `php${digits}-php-fpm.service`,
+            poolReady: Boolean(runtime?.poolReady),
+            command: `sudo dnf install -y php${digits}-php-fpm php${digits}-php-cli`,
+            note: "Remi package: enable the Remi repository once, then each version ships its own php-fpm unit and pool.",
+          });
+        }
+        return entries;
+      }
+      function phpInfo() {
+        if (phpMissing) {
+          return {
+            runtimes: [],
+            phpenv: { available: false, root: null, globalVersion: null, versions: [], note: null },
+            defaultId: null,
+            global: null,
+            effectiveId: null,
+            effectiveVersion: null,
+            socket: null,
+            notes: ["No PHP installation was found on this machine."],
+            warning: null,
+            catalog: phpCatalog([]),
+            installHints: [
+              {
+                label: "Distribution PHP-FPM",
+                command: "sudo dnf install -y php php-fpm",
+                note: "Installs the PHP Fedora ships plus `php-fpm.service`, the pool Apache proxies to.",
+              },
+              {
+                label: "Several versions side by side (Remi)",
+                command: "sudo dnf install -y php82-php-fpm php83-php-fpm",
+                note: "Enable the Remi repository first. Each package brings its own unit and pool socket.",
+              },
+              {
+                label: "phpenv (CLI versions)",
+                command: "phpenv install 8.4.1 && phpenv global 8.4.1",
+                note: "phpenv builds are CLI only; a website can use one once its pool socket runs.",
+              },
+            ],
+          };
+        }
+        const runtimes = [
+          {
+            id: "system",
+            version: "8.3.8",
+            source: "system",
+            label: "PHP 8.3.8 (system)",
+            binary: "/usr/bin/php",
+            fpmBinary: "/usr/sbin/php-fpm",
+            fpmSocket: "/run/php-fpm/www.sock",
+            poolReady: !phpDisabled,
+            unit: "php-fpm.service",
+            unitInstalled: true,
+            canStart: false,
+            removalPackages: [
+              "php",
+              "php-fpm",
+              "php-mbstring",
+              "php-xml",
+              "php-pdo",
+              "php-mysqlnd",
+              "php-opcache",
+              "php-intl",
+            ],
+          },
+          {
+            id: "remi-8.2",
+            version: "8.2.27",
+            source: "remi",
+            label: "PHP 8.2.27 (Remi)",
+            binary: "/usr/bin/php82",
+            fpmBinary: "/opt/remi/php82/root/usr/sbin/php-fpm",
+            fpmSocket: "/var/opt/remi/php82/run/php-fpm/www.sock",
+            poolReady: !phpDisabled,
+            unit: "php82-php-fpm.service",
+            unitInstalled: true,
+            canStart: false,
+          },
+          {
+            id: "remi-8.4",
+            version: "8.4.10",
+            source: "remi",
+            label: "PHP 8.4.10 (Remi)",
+            binary: "/usr/bin/php84",
+            fpmBinary: "/opt/remi/php84/root/usr/sbin/php-fpm",
+            fpmSocket: "/var/opt/remi/php84/run/php-fpm/www.sock",
+            poolReady: false,
+            unit: "php84-php-fpm.service",
+            unitInstalled: true,
+            canStart: true,
+            removalPackages: [
+              "php84-php-fpm",
+              "php84-php-cli",
+              "php84-php-mbstring",
+              "php84-php-xml",
+              "php84-php-pdo",
+              "php84-php-mysqlnd",
+              "php84-php-opcache",
+              "php84-php-intl",
+            ],
+            missingExtensions: ["mbstring", "pdo_mysql", "intl"],
+          },
+          {
+            id: "phpenv-8.4.1",
+            version: "8.4.1",
+            source: "phpenv",
+            label: "PHP 8.4.1 (phpenv)",
+            binary: "/home/user/.phpenv/versions/8.4.1/bin/php",
+            fpmBinary: "/home/user/.phpenv/versions/8.4.1/sbin/php-fpm",
+            fpmSocket: "/home/user/.phpenv/versions/8.4.1/var/run/php-fpm.sock",
+            poolReady: false,
+            unit: null,
+            unitInstalled: false,
+            canStart: false,
+          },
+        ];
+        for (const selector of demoInstalled) {
+          if (runtimes.some((runtime) => runtime.id === selector)) continue;
+          const version = selector === "system" ? "8.3.8" : selector.replace("remi-", "");
+          const digits = version.replace(".", "");
+          runtimes.push({
+            id: selector,
+            version,
+            source: selector === "system" ? "system" : "remi",
+            label: selector === "system" ? `PHP ${version} (system)` : `PHP ${version} (Remi)`,
+            binary: `/usr/bin/php${digits === "838" ? "" : digits}`,
+            fpmBinary: null,
+            fpmSocket:
+              selector === "system"
+                ? "/run/php-fpm/www.sock"
+                : `/var/opt/remi/php${digits}/run/php-fpm/www.sock`,
+            poolReady: false,
+            unit: selector === "system" ? "php-fpm.service" : `php${digits}-php-fpm.service`,
+            unitInstalled: true,
+            canStart: true,
+          });
+        }
+        const effectiveId = settings.phpVersion || "system";
+        const effective = runtimes.find((runtime) => runtime.id === effectiveId) ?? runtimes[0];
+        return {
+          runtimes,
+          phpenv: {
+            available: true,
+            root: "/home/user/.phpenv",
+            globalVersion: "8.4.1",
+            versions: ["8.4.1"],
+            note: "phpenv switches the CLI PHP per directory. A phpenv build serves the web only when its own php-fpm pool socket exists.",
+          },
+          defaultId: "system",
+          global: settings.phpVersion ?? null,
+          effectiveId: effective.id,
+          effectiveVersion: effective.version,
+          socket: phpDisabled ? null : effective.fpmSocket,
+          notes: [
+            "phpenv switches the CLI PHP per directory. A phpenv build serves the web only when its own php-fpm pool socket exists.",
+          ],
+          warning: phpDisabled
+            ? "No running php-fpm pool was found; Apache keeps its default PHP handler."
+            : null,
+          catalog: phpCatalog(runtimes),
+        };
       }
 
       const handlers = {
@@ -205,17 +413,33 @@
                   hint: "This system does not run systemd (containers usually do not). Servora needs systemd to manage services.",
                 },
               }
-            : {
-                services,
-                allRunning: services.every((s) => s.state === "active"),
-                running: services.filter((s) => s.state === "active").length,
-                total: services.length,
-                systemdAvailable: true,
-                observedAtMs: Date.now(),
-              },
+            : (() => {
+                // `?scenario=stopped` parks every unit so the idle (grey) header
+                // badge can be checked without stopping real services.
+                const current =
+                  scenario === "stopped"
+                    ? services.map((service) => ({
+                        ...service,
+                        state: "inactive",
+                        subState: "dead",
+                      }))
+                    : services;
+                return {
+                  services: current,
+                  allRunning: current.every((s) => s.state === "active"),
+                  running: current.filter((s) => s.state === "active").length,
+                  total: current.length,
+                  systemdAvailable: true,
+                  observedAtMs: Date.now(),
+                };
+              })(),
         get_service_status: () => services[0],
         get_app_settings: () => settings,
         save_app_settings: (args) => Object.assign(settings, args.settings),
+        // The harness has no native webview zoom, so CSS zoom previews it.
+        apply_font_scale: (args) => {
+          document.body.style.zoom = String((args.scalePercent ?? 100) / 100);
+        },
         get_app_info: () => ({
           name: "Servora",
           version: "0.1.0",
@@ -273,12 +497,37 @@
           };
         },
         // ---------------------------------------------------- website manager
-        get_websites: () =>
-          new URLSearchParams(location.search).get("empty") === "1" ? [] : websites,
+        get_websites: () => {
+          const params = new URLSearchParams(location.search);
+          if (params.get("empty") === "1") return [];
+          // `?websites=<n>` pads the fixture so pagination can be exercised.
+          const wanted = Number(params.get("websites") || 0);
+          if (!Number.isFinite(wanted) || wanted <= websites.length) return websites;
+          const base = websites[0];
+          const padded = [...websites];
+          for (let index = websites.length; index < wanted; index += 1) {
+            const name = `project-${String(index + 1).padStart(2, "0")}`;
+            padded.push({
+              ...base,
+              id: name,
+              name,
+              domain: `${name}.test`,
+              projectPath: `/home/user/Work/${name}`,
+              documentRoot: `/home/user/Work/${name}/public`,
+              phpVersion: index % 3 === 0 ? "remi-8.2" : null,
+              url: `http://${name}.test`,
+            });
+          }
+          return padded;
+        },
         get_website: (args) => websites.find((site) => site.id === args.website),
+        open_site_folder: (args) => `/home/user/Work/${args.website}`,
         get_website_history: () => history,
-        get_virtualhost_status: () => ({
+        get_virtualhost_status: (args) => ({
           owner: "servora",
+          phpVersion: websites.find((site) => site.domain === args.domain)?.phpVersion
+            ? (phpInfo().runtimes.find((r) => r.id === websites.find((site) => site.domain === args.domain).phpVersion) || {}).version
+            : null,
           serverNames: ["e-perpus-skenda.com"],
           serverAliases: ["www.e-perpus-skenda.com"],
           documentRoots: ["/home/user/Work/e-perpus/public"],
@@ -339,6 +588,7 @@
             projectPath: request.projectPath,
             documentRoot: request.documentRoot || `${request.projectPath}/public`,
             projectType: request.projectType || "laravel",
+            phpVersion: request.phpVersion ?? null,
             origin: "created",
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
@@ -370,6 +620,202 @@
           };
         },
         update_website: (args) => handlers.create_website({ request: args.request }),
+        get_helper_status: () => ({
+          path: "/usr/libexec/servora-helper",
+          installed: true,
+          installedVersion: helperOutdated ? "0.1.4" : "0.1.4",
+          planApi: helperOutdated ? 1 : 2,
+          requiredPlanApi: 2,
+          outdated: helperOutdated,
+          bundledPath: "/home/user/Work/servora/src-tauri/target/release/servora-helper",
+          canUpdate: true,
+        }),
+        update_helper: () => {
+          helperOutdated = false;
+          return handlers.get_helper_status();
+        },
+        get_php_runtimes: () => phpInfo(),
+        get_php_runtime_details: (args) => {
+          const runtime = phpInfo().runtimes.find((candidate) => candidate.id === args.runtime);
+          return {
+            binary: runtime?.binary ?? "/usr/bin/php",
+            extensions: [
+              "Core",
+              "ctype",
+              "curl",
+              "dom",
+              "fileinfo",
+              "json",
+              "mbstring",
+              "openssl",
+              "pdo",
+              "pdo_mysql",
+              "tokenizer",
+              "xml",
+              "zip",
+            ],
+            iniFile: "/etc/opt/remi/php82/php.ini",
+            iniScanDir: "/etc/opt/remi/php82/php.d",
+            settings: [
+              { key: "memory_limit", value: "256M" },
+              { key: "upload_max_filesize", value: "64M" },
+              { key: "post_max_size", value: "64M" },
+              { key: "max_execution_time", value: "60" },
+              { key: "max_input_vars", value: "2000" },
+              { key: "display_errors", value: "Off" },
+            ],
+            missingExtensions: runtime?.missingExtensions ?? [],
+          };
+        },
+        get_system_resources: () => ({
+          cpuCount: 8,
+          load1: 0.62,
+          load5: 0.48,
+          load15: 0.4,
+          loadPercent: 8,
+          memoryTotalKb: 16_384_000,
+          memoryAvailableKb: 9_716_000,
+          memoryUsedKb: 6_668_000,
+          memoryUsedPercent: 40.7,
+          swapTotalKb: 8_388_608,
+          swapUsedKb: 512_000,
+          diskTotalKb: 512_000_000,
+          diskAvailableKb: 214_000_000,
+          diskUsedKb: 298_000_000,
+          diskUsedPercent: 58.2,
+          diskPath: "/home/user/.local/share/servora",
+          diskMount: "/home",
+          uptimeSeconds: 372_400,
+          // Servora's own footprint, not the host's.
+          selfMemoryKb: 186_368,
+          selfUptimeSeconds: 7_320,
+          kernel: "6.16.7-200.fc45.x86_64",
+          fedoraRelease: "Fedora release 45 (Forty Five)",
+        }),
+        install_php_version: async (args) => {
+          const selector = args.request.selector;
+          // Pretend the helper runs two dnf transactions and streams its steps,
+          // so the progress bar can be reviewed in the harness.
+          const steps = [
+            "dnf install -y https://rpms.remirepo.net/fedora/45/remi-release-45.rpm dnf-plugins-core",
+            "dnf install -y php82-php-fpm php82-php-cli",
+          ];
+          const emitProgress = (payload) =>
+            window.__mockEmit?.("servora://plan-progress", payload);
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          for (let index = 0; index < steps.length; index += 1) {
+            const base = {
+              stepId: `install-${index}`,
+              description: steps[index],
+              index: index + 1,
+              total: steps.length,
+            };
+            emitProgress({ ...base, state: "started", succeeded: false });
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            emitProgress({ ...base, state: "finished", succeeded: true });
+          }
+          demoInstalled.add(selector);
+          return {
+            operation: "install-php",
+            websiteId: null,
+            websiteName: selector,
+            success: true,
+            outcome: { operation: "install-php", success: true, steps: [], warnings: [] },
+            website: null,
+            warnings: [],
+            message: `${selector} installed`,
+          };
+        },
+        php_pool_recipe: (args) => ({
+          version: "8.4.1",
+          unit: "servora-php841-fpm.service",
+          socket: "/home/demo/.phpenv/versions/8.4.1/var/run/php-fpm.sock",
+          steps: [
+            {
+              label: "1. Copy the build where a service may execute it",
+              command:
+                "sudo install -d -m 0755 /opt/servora/php\nsudo cp -a /home/demo/.phpenv/versions/8.4.1 /opt/servora/php/8.4.1\nsudo semanage fcontext -a -t bin_t '/opt/servora/php/8.4.1/sbin(/.*)?'\nsudo restorecon -R /opt/servora/php/8.4.1",
+              note: "A home directory is not a place a system service may run code from.",
+            },
+            {
+              label: "2. Write the pool configuration",
+              command:
+                "sudo tee /etc/servora/php/8.4.1-fpm.conf >/dev/null <<'CONF'\n[www]\nuser = apache\nlisten = /home/demo/.phpenv/versions/8.4.1/var/run/php-fpm.sock\nCONF",
+              note: "The socket is the exact path Servora looks for.",
+            },
+            {
+              label: "3. Let SELinux allow Apache to use the socket",
+              command:
+                "sudo semanage fcontext -a -t httpd_var_run_t '/home/demo/.phpenv/versions/8.4.1/var/run(/.*)?'\nsudo restorecon -R /home/demo/.phpenv/versions/8.4.1/var/run",
+            },
+            {
+              label: `4. Install the unit and start \`servora-php841-fpm.service\``,
+              command:
+                "sudo systemctl daemon-reload\nsudo systemctl enable --now servora-php841-fpm.service",
+              note: "Press Reload here: the version shows its pool as ready.",
+            },
+          ],
+        }),
+        remove_php_version: (args) => ({
+          runtime: args.runtime,
+          unit: "php84-php-fpm.service",
+          success: true,
+          packages: [
+            "php84-php-fpm",
+            "php84-php-cli",
+            "php84-php-mbstring",
+            "php84-php-xml",
+            "php84-php-pdo",
+            "php84-php-mysqlnd",
+            "php84-php-opcache",
+            "php84-php-intl",
+          ],
+          blockedBy: [],
+        }),
+        install_php_extensions: (args) => ({
+          runtime: args.runtime,
+          unit: "php84-php-fpm.service",
+          success: true,
+          packages: ["php84-php-mbstring", "php84-php-xml", "php84-php-pdo"],
+          restartedPool: true,
+        }),
+        start_php_pool: (args) => {
+          const runtime = phpInfo().runtimes.find((entry) => entry.id === args.runtime);
+          if (!runtime) throw { code: "not_found", message: `unknown runtime ${args.runtime}` };
+          if (!runtime.unit) {
+            throw {
+              code: "unsupported",
+              message: `${runtime.label} is not managed by systemd`,
+              hint: "Start its php-fpm by hand.",
+            };
+          }
+          return {
+            unit: runtime.unit,
+            state: "active",
+            subState: "running",
+            description: runtime.label,
+            started: true,
+          };
+        },
+        set_website_php_version: (args) => {
+          const site = websites.find((entry) => entry.id === args.request.website);
+          if (!site) throw { code: "not_found", message: `unknown website ${args.request.website}` };
+          site.phpVersion = args.request.phpVersion ?? null;
+          return {
+            operation: "update",
+            websiteId: site.id,
+            websiteName: site.name,
+            success: true,
+            outcome: { operation: "update", success: true, steps: [], warnings: [], warningsRollback: null },
+            website: site,
+            warnings: [],
+          };
+        },
+        apply_global_php_version: () => ({
+          updated: websites.filter((site) => !site.phpVersion).map((site) => site.name),
+          failed: [],
+          total: websites.length,
+        }),
         rename_website: (args) =>
           handlers.update_website({
             website: args.request.website,
@@ -378,6 +824,20 @@
               domain: args.request.domain,
             },
           }),
+        get_website_env: (args) => {
+          const site = websites.find((candidate) => candidate.id === args.website);
+          const path = `${site?.projectPath ?? "/home/you/Work/project"}/.env`;
+          return {
+            website: site?.name ?? "website",
+            projectPath: site?.projectPath ?? "",
+            projectType: site?.projectType ?? "laravel",
+            path,
+            exists: true,
+            readable: true,
+            appUrl: site ? `http://${site.domain}` : null,
+            suggested: site ? `http://${site.domain}` : "http://website.test",
+          };
+        },
         remove_website: (args) => {
           websites = websites.filter((site) => site.id !== args.website);
           return {
@@ -395,7 +855,8 @@
             ip: "127.0.0.1",
             website: site.name,
             websiteId: site.id,
-            managed: true,
+            // The last fixture row stands for a line another tool owns.
+            managed: index !== websites.length - 1,
             line: index + 3,
           })),
           hostsPath: "/etc/hosts",
@@ -447,16 +908,28 @@
         import_siteforge_websites: () => ({ imported: [], skipped: [], failed: [] }),
         get_environment_diagnostics: () => ({
           host: hostInfo,
-          checks: [
-            { id: "apache-installed", label: "Apache httpd", status: "passed", detail: "httpd 2.4.71 is installed and enabled." },
-            { id: "apache-running", label: "Apache running", status: "passed", detail: "httpd.service is active (running)." },
-            { id: "php-fpm", label: "PHP-FPM", status: "passed", detail: "php-fpm 8.5.11 with the www pool socket." },
-            { id: "mariadb", label: "MariaDB", status: "warning", detail: "mariadb.service is installed but stopped.", remediation: "systemctl start mariadb.service" },
-            { id: "selinux", label: "SELinux", status: "passed", detail: "Enforcing — Servora sets contexts, never disables SELinux." },
-            { id: "helper", label: "Privileged helper", status: "failed", detail: "servora-helper was not found at /usr/libexec/servora-helper.", remediation: "sudo dnf install --refresh ./Servora-0.1.0-1.x86_64.rpm" },
-            { id: "hosts", label: "Hosts file", status: "passed", detail: "3 managed domains, 0 duplicates." },
-          ],
-          summary: { passed: 5, warnings: 1, failed: 1, notApplicable: 0, total: 7 },
+          checks: phpMissing
+            ? [
+                { id: "apache-installed", label: "Apache httpd", status: "passed", detail: "httpd 2.4.71 is installed and enabled." },
+                { id: "apache-running", label: "Apache running", status: "passed", detail: "httpd.service is active (running)." },
+                { id: "php-installed", label: "PHP", status: "failed", detail: "PHP is not installed", remediation: "sudo dnf install php php-fpm" },
+                { id: "php-fpm-running", label: "PHP-FPM running", status: "failed", detail: "php-fpm.service is not installed", remediation: "sudo dnf install php php-fpm" },
+                { id: "mariadb", label: "MariaDB", status: "passed", detail: "mariadb.service is active (running)." },
+                { id: "hosts", label: "Hosts file", status: "passed", detail: "3 managed domains, 0 duplicates." },
+              ]
+            : [
+                { id: "apache-installed", label: "Apache httpd", status: "passed", detail: "httpd 2.4.71 is installed and enabled." },
+                { id: "apache-running", label: "Apache running", status: "passed", detail: "httpd.service is active (running)." },
+                { id: "php-installed", label: "PHP", status: "passed", detail: "PHP 8.3.8 (cli) (built: Oct 24 2025)" },
+                { id: "php-fpm-running", label: "PHP-FPM running", status: "passed", detail: "php-fpm.service is active (running)" },
+                { id: "mariadb", label: "MariaDB", status: "warning", detail: "mariadb.service is installed but stopped.", remediation: "systemctl start mariadb.service" },
+                { id: "selinux", label: "SELinux", status: "passed", detail: "Enforcing — Servora sets contexts, never disables SELinux." },
+                { id: "helper", label: "Privileged helper", status: "failed", detail: "servora-helper was not found at /usr/libexec/servora-helper.", remediation: "sudo dnf install --refresh ./Servora-0.1.0-1.x86_64.rpm" },
+                { id: "hosts", label: "Hosts file", status: "passed", detail: "3 managed domains, 0 duplicates." },
+              ],
+          summary: phpMissing
+            ? { passed: 3, warnings: 0, failed: 2, notApplicable: 0, total: 6 }
+            : { passed: 5, warnings: 1, failed: 1, notApplicable: 0, total: 8 },
           generatedAtMs: Date.now(),
         }),
         get_environment_setup: () => ({
@@ -492,8 +965,33 @@
           helperInstalled: false,
         }),
         start_service: (args) => ({}, void args),
-        "plugin:event|listen": () => 1,
-        "plugin:event|unlisten": () => null,
+        quit_app: () => ({ ok: true }),
+        hide_to_tray: () => ({ ok: true }),
+        // Fullscreen is a window property; the harness keeps a flag so the
+        // button, the palette entry and Escape can be previewed.
+        get_fullscreen: () => window.__mockFullscreen === true,
+        set_fullscreen: (args) => {
+          window.__mockFullscreen = Boolean(args.enabled);
+          return window.__mockFullscreen;
+        },
+        toggle_fullscreen: () => {
+          window.__mockFullscreen = !window.__mockFullscreen;
+          return window.__mockFullscreen;
+        },
+        "plugin:event|listen": (args) => {
+          const list = eventListeners.get(args.event) ?? [];
+          list.push(args.handler);
+          eventListeners.set(args.event, list);
+          return args.handler;
+        },
+        "plugin:event|unlisten": (args) => {
+          const list = eventListeners.get(args.event) ?? [];
+          eventListeners.set(
+            args.event,
+            list.filter((id) => id !== args.eventId),
+          );
+          return null;
+        },
         "plugin:dialog|open": () => null,
         "plugin:opener|open_url": () => null,
       };
@@ -502,6 +1000,10 @@
       // event API (tray, settings), so the mock has to provide it too.
       const callbacks = new Map();
       let nextCallbackId = 0;
+      // Event listeners registered through `@tauri-apps/api/event`.
+      const eventListeners = new Map();
+
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 
       window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
@@ -518,8 +1020,21 @@
         invoke: async (command, args) => {
           const handler = handlers[command.split("|")[0]] || handlers[command];
           if (!handler) throw { code: "not_mocked", message: `no mock for ${command}` };
-          return handler(args ?? {});
+          const result = handler(args ?? {});
+          // `?slowlogs=1` keeps the journal read pending so the Logs loading
+          // state can be inspected; the real command is never delayed.
+          if (slowLogs > 0 && command === "get_service_logs") {
+            await new Promise((resolve) => setTimeout(resolve, slowLogs));
+          }
+          return result;
         },
+      };
+
+      // Simulate a backend event (the real app emits these from Rust).
+      window.__mockEmit = (event, payload) => {
+        for (const id of eventListeners.get(event) ?? []) {
+          callbacks.get(id)?.({ event, id, payload });
+        }
       };
 
       await import("/src/main.js");
@@ -535,6 +1050,11 @@
       if (params.get("openSelect") === "1") {
         await new Promise((resolve) => setTimeout(resolve, 150));
         document.querySelector(".select-trigger")?.click();
+      }
+      // `?closePrompt=1` shows the close/quit dialog exactly as the backend asks.
+      if (params.get("closePrompt") === "1") {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        window.__mockEmit("servora://close-requested", { minimizeToTray: true });
       }
 
       // Navigation smoke test: `?smoke=1` clicks every sidebar entry and reports
@@ -697,6 +1217,32 @@
           await new Promise((resolve) => setTimeout(resolve, 120));
           if (document.querySelector('[role="dialog"]')) {
             problems.push("Escape did not close the dialog");
+          }
+        }
+
+        // Close prompt: the window close button must ask before anything closes.
+        window.__mockEmit("servora://close-requested", { minimizeToTray: true });
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        const closeDialog = [...document.querySelectorAll('[role="dialog"]')].find((node) =>
+          node.textContent.includes("Close Servora?"),
+        );
+        if (!closeDialog) {
+          problems.push("the close prompt did not open");
+        } else {
+          const buttons = [...closeDialog.querySelectorAll("button")];
+          const labels = buttons.map((button) => button.textContent.trim());
+          for (const expected of ["Cancel", "Minimize to tray", "Quit Servora"]) {
+            if (!labels.includes(expected)) {
+              problems.push(`the close prompt has no "${expected}" button`);
+            }
+          }
+          if (!closeDialog.querySelector("#close-always-ask")) {
+            problems.push("the close prompt has no 'ask before closing' checkbox");
+          }
+          buttons.find((button) => button.textContent.trim() === "Cancel")?.click();
+          await new Promise((resolve) => setTimeout(resolve, 140));
+          if (document.querySelector('[role="dialog"]')) {
+            problems.push("Cancel did not dismiss the close prompt");
           }
         }
 

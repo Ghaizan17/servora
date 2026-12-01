@@ -15,6 +15,8 @@ import { inlineSpinner, placeholder } from "../components/ui.js";
 import { confirmDialog, openModal } from "../components/modal.js";
 import { createWebsiteForm } from "../components/websiteForm.js";
 import { openMigrationDialog } from "../components/migrationDialog.js";
+import { openDomainEditor } from "../components/domainEditor.js";
+import { select } from "../components/select.js";
 
 const STATUS_META = {
   live: { label: "Live", className: "state-active" },
@@ -27,8 +29,8 @@ const STATUS_META = {
 
 const SORTS = [
   { id: "name", label: "Name" },
-  { id: "recent", label: "Recent" },
-  { id: "type", label: "Type" },
+  { id: "recent", label: "Last changed" },
+  { id: "type", label: "Project type" },
 ];
 
 const ORIGIN_LABELS = {
@@ -61,20 +63,15 @@ export function Websites() {
     <div class="flex flex-wrap items-center gap-2">
       <div class="relative min-w-[180px] flex-1">
         <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted">${icons.search(15)}</span>
-        <input data-role="search" type="search" class="field w-full pl-9" placeholder="Search websites, domains or paths…" aria-label="Search websites" />
+        <input data-role="search" type="search" class="field w-full pl-9" placeholder="Search name, domain or path" aria-label="Search websites" />
       </div>
       <div class="segmented" role="group" aria-label="Filter websites">
         <button data-filter="all" aria-pressed="true">All</button>
         <button data-filter="live" aria-pressed="false">Live</button>
         <button data-filter="issues" aria-pressed="false">Needs attention</button>
       </div>
-      <div class="segmented" role="group" aria-label="Sort websites">
-        ${SORTS.map(
-          (sort, index) =>
-            `<button data-sort="${sort.id}" aria-pressed="${index === 0}">${sort.label}</button>`,
-        ).join("")}
-      </div>
-      <button data-role="refresh" class="btn" title="Reload the website list">${icons.refresh(14)}</button>
+      <div data-role="sort"></div>
+      <button data-role="refresh" class="btn px-2" title="Reload the website list" aria-label="Reload the website list">${icons.refresh(14)}</button>
       <button data-role="import" class="btn" title="Import websites created by siteForge">
         ${icons.download(14)}<span class="hidden md:inline">Import</span>
       </button>
@@ -90,13 +87,24 @@ export function Websites() {
   const search = element.querySelector('[data-role="search"]');
   const summary = element.querySelector('[data-role="summary"]');
   const refreshButton = element.querySelector('[data-role="refresh"]');
-
   let websites = [];
   let loading = true;
   let error = null;
   let query = "";
   let filter = "all";
   let sort = "name";
+
+  element.querySelector('[data-role="sort"]').append(
+    select({
+      ariaLabel: "Sort websites",
+      value: sort,
+      options: SORTS.map((option) => ({ value: option.id, label: option.label })),
+      onChange: (next) => {
+        sort = next;
+        render();
+      },
+    }).element,
+  );
 
   function filtered() {
     const needle = query.trim().toLowerCase();
@@ -126,28 +134,35 @@ export function Websites() {
     row.className = "card group flex flex-wrap items-center gap-3 px-4 py-3";
     row.dataset.website = website.id;
     row.innerHTML = `
-      <div class="grid h-9 w-9 flex-none place-items-center rounded-xl border border-line bg-panel-soft text-accent">
-        ${icons.globe(17)}
+      <div class="icon-tile h-9 w-9">
+        ${icons.globe(16)}
       </div>
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
-          <h3 class="truncate text-[13.5px] font-semibold text-ink">${escapeHtml(website.name)}</h3>
+          <h3 class="truncate text-[13.5px] font-medium text-ink">${escapeHtml(website.name)}</h3>
           ${statusBadge(website.state)}
           <span class="badge">${escapeHtml(website.projectType)}</span>
+          ${
+            website.phpVersion
+              ? `<span class="badge" title="PHP version pinned for this website">PHP ${escapeHtml(phpLabel(website.phpVersion))}</span>`
+              : ""
+          }
           ${originBadge(website.origin)}
         </div>
         <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-muted">
-          <a href="${escapeHtml(website.url)}" data-role="open" class="font-mono text-accent hover:underline">${escapeHtml(website.domain)}</a>
+          <a href="${escapeHtml(website.url)}" data-role="open" class="font-mono text-ink-soft hover:text-accent hover:underline">${escapeHtml(website.domain)}</a>
           <span class="truncate font-mono" title="${escapeHtml(website.documentRoot)}">${escapeHtml(shortPath(website.documentRoot))}</span>
         </div>
       </div>
-      <div class="ml-auto flex items-center gap-1.5">
-        <button data-action="details" class="btn btn-ghost" title="Details">${icons.info(14)}</button>
-        <button data-action="edit" class="btn btn-ghost" title="Edit website">${icons.pencil(14)}</button>
-        <button data-action="remove" class="btn btn-ghost btn-danger" title="Remove website">${icons.trash(14)}</button>
+      <div class="ml-auto flex flex-wrap items-center gap-1">
+        <button data-action="folder" class="chip" title="Open the project folder">${icons.folder(14)}<span>Folder</span></button>
+        <button data-action="details" class="chip" title="Details">${icons.info(14)}<span>Details</span></button>
+        <button data-action="edit" class="chip" title="Edit website">${icons.pencil(14)}<span>Edit</span></button>
+        <button data-action="remove" class="chip chip-danger" title="Remove website">${icons.trash(14)}<span>Remove</span></button>
       </div>
     `;
 
+    row.querySelector('[data-action="folder"]').addEventListener("click", () => openFolder(website));
     row.querySelector('[data-action="details"]').addEventListener("click", () => showDetails(website));
     row.querySelector('[data-action="edit"]').addEventListener("click", () => showEdit(website));
     row.querySelector('[data-action="remove"]').addEventListener("click", () => showRemove(website));
@@ -239,10 +254,12 @@ export function Websites() {
   function renderSummary() {
     const live = websites.filter((website) => website.state === "live").length;
     const issues = websites.length - live;
+    const dot = `<span class="text-muted"> · </span>`;
     summary.innerHTML = `
-      <span>${websites.length} website${websites.length === 1 ? "" : "s"}</span>
-      <span class="text-ok">${live} served</span>
-      ${issues > 0 ? `<span class="text-warn">${issues} need attention</span>` : ""}
+      <span>${websites.length} ${websites.length === 1 ? "website" : "websites"}</span>
+      ${dot}
+      <span>${live} live</span>
+      ${issues > 0 ? `${dot}<span class="text-warn">${issues} ${issues === 1 ? "needs" : "need"} attention</span>` : ""}
     `;
   }
 
@@ -338,9 +355,24 @@ export function Websites() {
       title: website.name,
       description: website.domain,
       width: "max-w-2xl",
-      body: `<div class="flex items-center gap-2 text-[12.5px] text-muted">${inlineSpinner(14)} Loading details…</div>`,
+      body: `<div class="flex items-center justify-center gap-2 py-4 text-[12.5px] text-muted">${inlineSpinner(14)} Loading details…</div>`,
       actions: [
         { label: "Close", onClick: (controller) => controller.close() },
+        {
+          label: "Copy path",
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(website.projectPath);
+              toast({ tone: "success", title: "Project path copied", message: website.projectPath, timeout: 2400 });
+            } catch {
+              toast({ tone: "error", title: "Clipboard unavailable", message: website.projectPath });
+            }
+          },
+        },
+        {
+          label: "Open folder",
+          onClick: () => openFolder(website),
+        },
         {
           label: "Rename domain",
           onClick: (controller) => {
@@ -372,6 +404,7 @@ export function Websites() {
       ["Project", website.projectPath],
       ["Document root", website.documentRoot],
       ["Project type", website.projectType],
+      ["PHP", vhost?.phpVersion ? `${phpLabel(vhost.phpVersion)} (live)` : website.phpVersion ? `${phpLabel(website.phpVersion)} (pinned)` : "follows the global version"],
       ["Origin", originLabel(website.origin)],
       ["Apache config", website.status.configPath],
       ["Config owner", website.status.configOwner],
@@ -396,7 +429,7 @@ export function Websites() {
       ${
         relevant.length
           ? `<div class="mt-5 border-t border-line pt-4">
-              <p class="text-[11px] font-semibold tracking-wide text-muted uppercase">Recent activity</p>
+              <h2 class="section-title">Recent activity</h2>
               <ul class="mt-2 grid gap-1.5 text-[12px] text-ink-soft">
                 ${relevant
                   .map(
@@ -420,47 +453,11 @@ export function Websites() {
   }
 
   function showRename(website) {
-    const body = document.createElement("div");
-    body.className = "grid gap-2";
-    body.innerHTML = `
-      <label for="rename-domain" class="text-[12px] font-medium text-ink-soft">New domain</label>
-      <input id="rename-domain" class="field w-full font-mono text-[12.5px]" value="${escapeHtml(website.domain)}" spellcheck="false" autocomplete="off" />
-      <p class="text-[11.5px] text-muted">The Apache VirtualHost and the hosts entry are renamed together; the duplicate entries siteForge used to leave behind are cleaned up.</p>
-    `;
-    openModal({
-      title: "Rename domain",
-      description: `${website.name} · currently ${website.domain}`,
-      body,
-      width: "max-w-lg",
-      actions: [
-        { label: "Cancel", onClick: (modal) => modal.close() },
-        {
-          label: "Rename",
-          primary: true,
-          onClick: async (modal) => {
-            const value = body.querySelector("input").value.trim();
-            if (!value) {
-              modal.setError("Enter a domain.");
-              return;
-            }
-            if (value === website.domain) {
-              modal.close();
-              return;
-            }
-            modal.setError("");
-            modal.setBusy(true, "Renaming…");
-            try {
-              const report = await api.renameWebsite(website.id, value);
-              modal.close();
-              announceResult(report, "Domain renamed");
-              await load();
-            } catch (failure) {
-              modal.setBusy(false);
-              reportFailure(modal, failure);
-            }
-          },
-        },
-      ],
+    openDomainEditor({
+      id: website.id,
+      name: website.name,
+      domain: website.domain,
+      onSaved: load,
     });
   }
 
@@ -480,7 +477,7 @@ export function Websites() {
 
     const controller = openModal({
       title: "Removing website",
-      body: `<div class="flex items-center gap-2 text-[12.5px] text-muted">${inlineSpinner(15)} Waiting for authorization…</div>`,
+      body: `<div class="flex items-center justify-center gap-2 py-4 text-[12.5px] text-muted">${inlineSpinner(15)} Waiting for authorization…</div>`,
       width: "max-w-md",
       actions: [],
     });
@@ -556,16 +553,6 @@ export function Websites() {
     });
   });
 
-  element.querySelectorAll("[data-sort]").forEach((button) => {
-    button.addEventListener("click", () => {
-      sort = button.dataset.sort;
-      element
-        .querySelectorAll("[data-sort]")
-        .forEach((other) => other.setAttribute("aria-pressed", String(other === button)));
-      render();
-    });
-  });
-
   refreshButton.addEventListener("click", () => {
     refreshButton.disabled = true;
     refreshButton.classList.add("animate-spin");
@@ -583,6 +570,23 @@ export function Websites() {
 
   return {
     element,
+    refresh: () => load(),
+    commands: () => [
+      { label: "Create a website", group: "Websites", icon: icons.plus, run: showCreate },
+      {
+        label: "Import sites from siteForge",
+        group: "Websites",
+        icon: icons.download,
+        run: showImport,
+      },
+      {
+        label: "Focus the website search",
+        group: "Websites",
+        icon: icons.search,
+        run: () => search.focus(),
+      },
+      { label: "Reload the website list", group: "Websites", icon: icons.refresh, run: () => load() },
+    ],
     mount() {
       load();
       // Refresh when the window regains focus, so external changes show up.
@@ -599,6 +603,13 @@ export function Websites() {
   };
 }
 
+/** `remi-8.2` → `8.2`, `phpenv-8.3.14` → `8.3.14`, `system` → `system`. */
+function phpLabel(selector) {
+  if (!selector) return "—";
+  const prefix = ["remi-", "phpenv-"].find((candidate) => selector.startsWith(candidate));
+  return prefix ? selector.slice(prefix.length) : selector;
+}
+
 function shortPath(path) {
   if (!path) return "—";
   const home = "/home/";
@@ -609,11 +620,42 @@ function shortPath(path) {
   return path;
 }
 
+async function openFolder(website) {
+  try {
+    await api.openSiteFolder(website.id);
+  } catch (error) {
+    toastError(error, "Could not open the project folder");
+  }
+}
+
 async function openUrl(url) {
+  if (!url) return;
   try {
     const { openUrl: open } = await import("@tauri-apps/plugin-opener");
     await open(url);
-  } catch {
-    window.open(url, "_blank", "noopener");
+    return;
+  } catch (error) {
+    // Most often a missing `opener:allow-default-urls` scope entry in the
+    // capability file; the anchor fallback below still has a chance to work in
+    // a plain browser preview.
+    console.warn("could not open the url with the system opener", error);
+  }
+
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.style.display = "none";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  } catch (failure) {
+    toast({
+      tone: "error",
+      title: "Could not open the browser",
+      message: url,
+      hint: failure?.message ?? null,
+    });
   }
 }

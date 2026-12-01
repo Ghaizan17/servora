@@ -4,6 +4,7 @@
  * Both are purely presentational: they never change application state.
  */
 import { escapeHtml } from "../lib/format.js";
+import { icons } from "../lib/icons.js";
 
 let host = null;
 const MAX_VISIBLE = 4;
@@ -14,10 +15,10 @@ function getHost() {
 }
 
 const TONES = {
-  success: { icon: "✓", classes: "border-ok/40 text-ok" },
-  error: { icon: "!", classes: "border-err/45 text-err" },
-  info: { icon: "i", classes: "border-line-strong text-ink-soft" },
-  warn: { icon: "!", classes: "border-warn/45 text-warn" },
+  success: { icon: icons.check(16), classes: "text-ok" },
+  error: { icon: icons.alert(16), classes: "text-err" },
+  info: { icon: icons.info(16), classes: "text-ink-soft" },
+  warn: { icon: icons.alert(16), classes: "text-warn" },
 };
 
 export function toast({ tone = "info", title, message, hint, timeout = 5200 }) {
@@ -30,16 +31,16 @@ export function toast({ tone = "info", title, message, hint, timeout = 5200 }) {
 
   const style = TONES[tone] ?? TONES.info;
   const element = document.createElement("div");
-  element.className = `toast card pointer-events-auto flex w-full max-w-md items-start gap-3 px-3.5 py-3 shadow-lg shadow-black/30 ${style.classes}`;
+  element.className = `toast card pointer-events-auto flex w-full max-w-md items-start gap-3 px-4 py-3 ${style.classes}`;
   element.setAttribute("role", tone === "error" ? "alert" : "status");
   element.innerHTML = `
-    <span class="mt-0.5 grid h-5 w-5 flex-none place-items-center rounded-full border text-[11px] font-bold ${style.classes}">${style.icon}</span>
+    <span class="mt-0.5 flex-none">${style.icon}</span>
     <div class="min-w-0 flex-1">
-      <p class="text-[13px] font-semibold text-ink">${escapeHtml(title)}</p>
+      <p class="text-[13px] font-medium text-ink">${escapeHtml(title)}</p>
       ${message ? `<p class="mt-0.5 text-[12px] leading-snug text-ink-soft">${escapeHtml(message)}</p>` : ""}
       ${hint ? `<p class="mt-1 text-[11.5px] leading-snug text-muted">${escapeHtml(String(hint).replace(/`/g, ""))}</p>` : ""}
     </div>
-    <button class="btn btn-ghost -mr-1 -mt-1 h-6 w-6 px-0 text-muted" aria-label="Dismiss notification">✕</button>
+    <button class="-mr-1 -mt-1 flex h-6 w-6 flex-none items-center justify-center rounded-md text-muted hover:bg-panel-soft hover:text-ink" aria-label="Dismiss notification">${icons.x(14)}</button>
   `;
 
   const dismiss = () => element.remove();

@@ -31,7 +31,7 @@ export function sectionHeader({ title, description, action }) {
   header.className = "flex items-start justify-between gap-4";
   header.innerHTML = `
     <div>
-      <h2 class="text-[13px] font-semibold tracking-wide text-ink uppercase">${escapeHtml(title)}</h2>
+      <h2 class="section-title">${escapeHtml(title)}</h2>
       ${description ? `<p class="mt-1 text-[12px] text-muted">${escapeHtml(description)}</p>` : ""}
     </div>
     <div class="flex items-center gap-2">${action ?? ""}</div>
@@ -64,7 +64,7 @@ export function placeholder({ icon = "•", title = "", message = "", tone = "mu
   badge.innerHTML = icon;
 
   const heading = document.createElement("p");
-  heading.className = "text-[13px] font-semibold text-ink";
+  heading.className = "text-[13px] font-medium text-ink";
   heading.textContent = title;
 
   wrapper.append(badge, heading);

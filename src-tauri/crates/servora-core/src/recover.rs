@@ -113,10 +113,7 @@ pub fn recover_sites(paths: &Paths) -> CoreResult<Vec<RecoveredSite>> {
             .primary_document_root()
             .map(str::to_string)
             .or_else(|| markers.project.clone());
-        let project_path = markers
-            .project
-            .clone()
-            .or_else(|| document_root.clone());
+        let project_path = markers.project.clone().or_else(|| document_root.clone());
         let Some(project_path) = project_path else {
             // Without a project path there is nothing safe to manage: the file is
             // listed as external through the import flow instead.
@@ -156,6 +153,8 @@ pub fn recover_sites(paths: &Paths) -> CoreResult<Vec<RecoveredSite>> {
                 project_path,
                 document_root: document_root.unwrap_or_default(),
                 project_type,
+                // The `# php:` marker keeps a pinned version across a recovery.
+                php_version: parsed.php_version.clone(),
                 origin: Some(WebsiteOrigin::Recovered),
                 created_at_ms: updated_at_ms,
                 updated_at_ms,
@@ -174,10 +173,8 @@ mod tests {
     use std::fs;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "servora-recover-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("servora-recover-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -195,6 +192,7 @@ mod tests {
             document_root: root.into(),
             project_type: ProjectType::Laravel,
             php_fpm_socket: None,
+            php_version: None,
         };
         fs::create_dir_all(&paths.apache_conf_dir).unwrap();
         fs::write(

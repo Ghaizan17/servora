@@ -46,6 +46,9 @@ pub struct Website {
     pub project_path: String,
     pub document_root: String,
     pub project_type: ProjectType,
+    /// PHP runtime selector this website pins (`None` follows the global setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php_version: Option<String>,
     #[serde(default)]
     pub origin: Option<WebsiteOrigin>,
     pub created_at_ms: i64,
@@ -89,6 +92,9 @@ pub struct WebsiteInput {
     /// Optional type override; detection is used when omitted.
     #[serde(default)]
     pub project_type: Option<String>,
+    /// Optional PHP runtime selector; the global setting is used when omitted.
+    #[serde(default)]
+    pub php_version: Option<String>,
 }
 
 /// Validated, normalised values ready to be planned.
@@ -100,6 +106,8 @@ pub struct ResolvedWebsite {
     pub project_path: PathBuf,
     pub document_root: PathBuf,
     pub project_type: ProjectType,
+    /// Validated PHP runtime selector, when the user pinned one.
+    pub php_version: Option<String>,
 }
 
 /// Validate a website name: letters, digits, dash, underscore and dot, must
@@ -178,6 +186,11 @@ impl WebsiteInput {
             _ => inspection.project_type,
         };
 
+        let php_version = match self.php_version.as_deref() {
+            Some(raw) => crate::php::validate_selector(raw)?,
+            None => None,
+        };
+
         Ok(ResolvedWebsite {
             id: slug(&name),
             name,
@@ -185,6 +198,7 @@ impl WebsiteInput {
             project_path: PathBuf::from(&inspection.project_path),
             document_root,
             project_type,
+            php_version,
         })
     }
 }
@@ -370,6 +384,7 @@ impl WebsiteStore {
             project_path: resolved.project_path.display().to_string(),
             document_root: resolved.document_root.display().to_string(),
             project_type: resolved.project_type,
+            php_version: resolved.php_version.clone(),
             origin: Some(origin),
             created_at_ms: now,
             updated_at_ms: now,
@@ -411,6 +426,7 @@ mod tests {
             project_path: format!("/tmp/{id}"),
             document_root: format!("/tmp/{id}/public"),
             project_type: ProjectType::Laravel,
+            php_version: None,
             origin: Some(WebsiteOrigin::Created),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -504,6 +520,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: None,
             project_type: None,
+            php_version: None,
         };
         let resolved = input.resolve().unwrap();
         assert_eq!(resolved.id, "e-perpus");
@@ -513,6 +530,7 @@ mod tests {
         let override_root = WebsiteInput {
             document_root: Some(project.join("bootstrap").display().to_string()),
             project_type: Some("php".into()),
+            php_version: None,
             ..input.clone()
         }
         .resolve()
@@ -534,6 +552,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: None,
             project_type: None,
+            php_version: None,
         };
         assert!(bad_domain.resolve().is_err());
 
@@ -543,17 +562,20 @@ mod tests {
             project_path: "/nonexistent/project".into(),
             document_root: None,
             project_type: None,
+            php_version: None,
         };
         assert!(bad_path.resolve().is_err());
 
         let bad_type = WebsiteInput {
             project_type: Some("django".into()),
+            php_version: None,
             ..WebsiteInput {
                 name: "a".into(),
                 domain: "a.test".into(),
                 project_path: project.display().to_string(),
                 document_root: None,
                 project_type: None,
+                php_version: None,
             }
         };
         assert!(bad_type.resolve().is_err());

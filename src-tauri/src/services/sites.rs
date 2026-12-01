@@ -15,6 +15,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use servora_core::diagnostics::{self, DiagnosticsReport, EnvironmentReport};
+use servora_core::envfile;
 use servora_core::hosts::HostsFile;
 use servora_core::migration::{
     self, MigrationCandidate, MigrationLog, MigrationRecord, MigrationScan,
@@ -23,6 +24,7 @@ use servora_core::operations::{
     check_conflicts, create_plan, live_status, remove_plan, update_plan, ConflictReport,
     SiteContext, WebsiteLiveStatus,
 };
+use servora_core::php::{self, PhpInventory, PhpResolution, PhpRuntime, PhpenvInfo};
 use servora_core::plan::{Plan, PlanOutcome};
 use servora_core::project::{self, ProjectInspection};
 use servora_core::selinux::SelinuxMode;
@@ -35,6 +37,54 @@ use crate::services::{logging, privileged};
 
 /// User the Apache worker runs as.
 pub const DEFAULT_APACHE_USER: &str = "apache";
+
+/// How long a detected PHP inventory is reused.
+const PHP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Process wide cache for [`php::detect`], cleared after a package install.
+fn php_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, PhpInventory)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, PhpInventory)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Fedora release string from `/etc/fedora-release`, used to build the Remi
+/// release RPM URL.
+fn read_fedora_release() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/fedora-release").ok()?;
+    let first = text.lines().next()?.trim().to_string();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// True when a `remi*.repo` file is already present.
+///
+/// Fedora 41+ reads repository files from `/usr/share/dnf5/repos.d` (where the
+/// Remi release RPM installs them), older releases from `/etc/yum.repos.d`; both
+/// are checked.
+fn remi_repository_configured() -> bool {
+    const DIRS: [&str; 3] = [
+        "/usr/share/dnf5/repos.d",
+        "/etc/yum.repos.d",
+        "/etc/dnf/repos.d",
+    ];
+    DIRS.iter().any(|directory| {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("remi")
+        })
+    })
+}
 
 /// A website plus the state Servora observed on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +126,27 @@ impl WebsiteView {
     }
 }
 
+/// PHP section of the Settings page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhpInfo {
+    pub runtimes: Vec<PhpRuntime>,
+    pub phpenv: PhpenvInfo,
+    pub default_id: Option<String>,
+    /// Version pinned in the settings (`None` = automatic).
+    pub global: Option<String>,
+    /// Runtime a website that does not pin a version would use.
+    pub effective_id: Option<String>,
+    pub effective_version: Option<String>,
+    pub socket: Option<String>,
+    pub notes: Vec<String>,
+    pub warning: Option<String>,
+    /// Copyable install recipes, for when no runtime was found at all.
+    pub install_hints: Vec<servora_core::php::PhpInstallHint>,
+    /// Every version Servora knows about, installed or not.
+    pub catalog: Vec<servora_core::php::PhpCatalogEntry>,
+}
+
 /// Result of a create / update / remove / import.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +160,39 @@ pub struct SiteOperationReport {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// Result of removing one PHP version.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhpRemovalReport {
+    pub runtime: String,
+    /// Pool unit that was stopped and is gone afterwards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub packages: Vec<String>,
+    /// Websites (or the global setting) that still pointed here.
+    pub blocked_by: Vec<String>,
+}
+
+/// Result of installing the missing extensions of one runtime.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhpExtensionReport {
+    pub runtime: String,
+    /// Pool unit that must be restarted so the new modules are loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub packages: Vec<String>,
+    pub restarted_pool: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_restart_error: Option<String>,
 }
 
 /// Result of an import run.
@@ -233,6 +337,382 @@ impl SiteService {
         }
     }
 
+    // ------------------------------------------------------------------ php
+
+    /// PHP runtimes discovered on this machine (cached briefly: detection runs
+    /// `php -v` for every version).
+    pub fn php_inventory(&self) -> PhpInventory {
+        if let Ok(guard) = php_cache().lock() {
+            if let Some((at, inventory)) = guard.as_ref() {
+                if at.elapsed() < PHP_CACHE_TTL {
+                    return inventory.clone();
+                }
+            }
+        }
+
+        let inventory = php::detect(&php::DetectionPaths::system());
+        if let Ok(mut guard) = php_cache().lock() {
+            *guard = Some((std::time::Instant::now(), inventory.clone()));
+        }
+        inventory
+    }
+
+    /// Drop the detection cache, e.g. right after a package was installed.
+    pub fn invalidate_php_cache(&self) {
+        if let Ok(mut guard) = php_cache().lock() {
+            *guard = None;
+        }
+    }
+
+    /// PHP version chosen in the settings, sanitised.
+    pub fn global_php_version(&self) -> Option<String> {
+        let raw = crate::services::config::load().php_version?;
+        php::validate_selector(&raw).ok().flatten()
+    }
+
+    /// Resolve what a website (or a website that does not pin a version) gets.
+    pub fn php_resolution(&self, website: Option<&str>) -> PhpResolution {
+        let global = self.global_php_version();
+        self.php_inventory().resolve(website, global.as_deref())
+    }
+
+    /// Manual pool recipe for a phpenv build (no unit, not managed by Servora).
+    pub fn php_pool_recipe(&self, runtime_id: &str) -> AppResult<php::PhpPoolRecipe> {
+        let inventory = self.php_inventory();
+        let runtime = inventory
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == runtime_id)
+            .ok_or_else(|| {
+                AppError::from(servora_core::CoreError::NotFound(format!(
+                    "PHP runtime `{runtime_id}`"
+                )))
+            })?;
+
+        if runtime.source != php::PhpSource::Phpenv {
+            return Err(AppError::from(servora_core::CoreError::Conflict(format!(
+                "{} already has a systemd pool; only phpenv builds need a manual recipe",
+                runtime.label
+            ))));
+        }
+
+        let binary = runtime.fpm_binary.as_deref().ok_or_else(|| {
+            AppError::from(servora_core::CoreError::NotFound(format!(
+                "php-fpm for {}",
+                runtime.label
+            )))
+        })?;
+        Ok(php::phpenv_pool_recipe(
+            std::path::Path::new(binary),
+            &runtime.version,
+        ))
+    }
+
+    /// Everything the Settings page needs to render the PHP section.
+    pub fn php_info(&self) -> PhpInfo {
+        let inventory = self.php_inventory();
+        let global = self.global_php_version();
+        let resolution = inventory.resolve(None, global.as_deref());
+        let no_runtimes = inventory.runtimes.is_empty();
+        let catalog = php::catalog(&inventory);
+        PhpInfo {
+            runtimes: inventory.runtimes,
+            phpenv: inventory.phpenv,
+            default_id: inventory.default_id,
+            global,
+            effective_id: resolution.effective_id,
+            effective_version: resolution.version,
+            socket: resolution.socket,
+            notes: inventory.notes,
+            warning: resolution.warning,
+            install_hints: if no_runtimes {
+                php::install_hints()
+            } else {
+                Vec::new()
+            },
+            catalog,
+        }
+    }
+
+    /// The systemd unit that serves a detected runtime's pool.
+    ///
+    /// Errors explain why nothing can be started: phpenv is not a service
+    /// manager, and a package directory without its unit file cannot be started
+    /// either. The returned name has passed [`php::is_pool_unit`].
+    pub fn php_pool_unit(&self, runtime_id: &str) -> AppResult<String> {
+        let inventory = self.php_inventory();
+        let runtime = inventory.find(runtime_id).ok_or_else(|| {
+            AppError::from(servora_core::CoreError::NotFound(format!(
+                "PHP runtime `{runtime_id}`"
+            )))
+        })?;
+
+        let Some(unit) = runtime.unit.clone() else {
+            return Err(AppError::from(servora_core::CoreError::Unsupported(
+                format!(
+                    "{} is not managed by systemd; start its php-fpm by hand (see the README)",
+                    runtime.label
+                ),
+            )));
+        };
+        if !php::is_pool_unit(&unit) {
+            return Err(AppError::from(servora_core::CoreError::Internal(format!(
+                "refusing to start {unit}: it is not a php-fpm pool unit"
+            ))));
+        }
+        if !runtime.unit_installed {
+            return Err(AppError::from(servora_core::CoreError::NotFound(format!(
+                "{unit} is not installed on this system"
+            ))));
+        }
+        Ok(unit)
+    }
+
+    /// Install one catalogue version through the privileged helper.
+    ///
+    /// Only PHP packages can be requested: the package list comes from
+    /// [`php::install_packages`] and the helper validates it again before dnf
+    /// runs. A Remi version also installs the Remi release RPM when that
+    /// repository is not configured yet.
+    /// Remove one PHP version again (`dnf remove`), refusing while anything uses it.
+    pub async fn remove_php(&self, runtime_id: &str) -> AppResult<PhpRemovalReport> {
+        let inventory = self.php_inventory();
+        let runtime = inventory
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == runtime_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from(servora_core::CoreError::NotFound(format!(
+                    "PHP runtime `{runtime_id}`"
+                )))
+            })?;
+
+        if runtime.source == php::PhpSource::Phpenv {
+            return Err(AppError::from(servora_core::CoreError::Unsupported(
+                "phpenv builds are removed with `phpenv uninstall`, not by dnf".to_string(),
+            )));
+        }
+
+        let packages = php::removal_packages(&runtime);
+        if packages.is_empty() {
+            return Err(AppError::from(servora_core::CoreError::Unsupported(
+                format!("{} has no removable packages", runtime.label),
+            )));
+        }
+
+        // Refuse while a website or the global setting still points here: the
+        // vhost would be left pointing at a socket that no longer exists.
+        let mut blocked_by = Vec::new();
+        if self.global_php_version().as_deref() == Some(runtime_id) {
+            blocked_by.push("the global PHP version".to_string());
+        }
+        for website in self.store()?.websites() {
+            if website.php_version.as_deref() == Some(runtime_id) {
+                blocked_by.push(format!("{} ({})", website.name, website.domain));
+            }
+        }
+        if !blocked_by.is_empty() {
+            return Err(AppError::from(servora_core::CoreError::Conflict(format!(
+                "{} is still used by {}; choose another version there first",
+                runtime.label,
+                blocked_by.join(", ")
+            ))));
+        }
+
+        let plan = servora_core::operations::remove_php_plan(&runtime)?;
+        let outcome = self.run(&plan).await?;
+        self.invalidate_php_cache();
+
+        let mut report = PhpRemovalReport {
+            runtime: runtime_id.to_string(),
+            unit: runtime.unit.clone(),
+            success: outcome.success,
+            message: outcome.failure_message(),
+            packages,
+            blocked_by,
+        };
+        if !outcome.success {
+            let detail = report
+                .message
+                .clone()
+                .unwrap_or_else(|| "the removal did not run".to_string());
+            logging::warn(&format!("removing {} failed: {detail}", runtime.label));
+        }
+        Ok(report)
+    }
+
+    /// Install the extensions a runtime is missing (`phpNN-php-mbstring`, …).
+    ///
+    /// A bare `php-fpm` has no mbstring, which makes every Laravel page answer
+    /// HTTP 500 with "undefined function mb_split".
+    pub async fn install_php_extensions(&self, runtime_id: &str) -> AppResult<PhpExtensionReport> {
+        let inventory = self.php_inventory();
+        let runtime = inventory
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == runtime_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from(servora_core::CoreError::NotFound(format!(
+                    "PHP runtime `{runtime_id}`"
+                )))
+            })?;
+
+        let packages = php::extension_packages_for(&runtime);
+        if packages.is_empty() {
+            return Err(AppError::from(servora_core::CoreError::Unsupported(
+                format!("{} has no installable extension packages", runtime.label),
+            )));
+        }
+
+        let plan = servora_core::plan::Plan::new("install-php-extensions", None).push(
+            servora_core::plan::Step::new(
+                "install-packages-0",
+                format!("dnf install -y {}", packages.join(" ")),
+                servora_core::plan::StepAction::InstallPackages {
+                    packages: packages.clone(),
+                    enable_repos: Vec::new(),
+                    label: format!("PHP extensions for {}", runtime.label),
+                },
+            ),
+        );
+        let outcome = self.run(&plan).await?;
+        self.invalidate_php_cache();
+
+        let mut report = PhpExtensionReport {
+            runtime: runtime_id.to_string(),
+            unit: runtime.unit.clone(),
+            success: outcome.success,
+            message: outcome.failure_message(),
+            packages,
+            restarted_pool: false,
+            pool_restart_error: None,
+        };
+
+        if !outcome.success {
+            let detail = report
+                .message
+                .clone()
+                .unwrap_or_else(|| "the install did not run".to_string());
+            logging::warn(&format!(
+                "installing extensions for {} failed: {detail}",
+                runtime.label
+            ));
+        }
+
+        Ok(report)
+    }
+
+    pub async fn install_php(&self, selector: &str) -> AppResult<SiteOperationReport> {
+        let inventory = self.php_inventory();
+        let entry = php::catalog(&inventory)
+            .into_iter()
+            .find(|entry| entry.selector == selector)
+            .ok_or_else(|| {
+                AppError::from(servora_core::CoreError::NotFound(format!(
+                    "PHP version `{selector}`"
+                )))
+            })?;
+
+        if entry.installed {
+            return Err(AppError::from(servora_core::CoreError::Conflict(format!(
+                "{} is already installed",
+                entry.label
+            ))));
+        }
+
+        let fedora_release = read_fedora_release();
+        let plan = servora_core::operations::install_php_plan(
+            &entry,
+            remi_repository_configured(),
+            fedora_release.as_deref(),
+        )?;
+
+        let outcome = self.run(&plan).await?;
+        let mut report = SiteOperationReport {
+            operation: "install-php".into(),
+            website_id: None,
+            website_name: Some(entry.label.clone()),
+            success: outcome.success,
+            warnings: outcome.warnings.clone(),
+            outcome: Some(outcome.clone()),
+            website: None,
+            message: outcome.failure_message(),
+        };
+
+        if outcome.success {
+            // The new binary and unit must be visible immediately afterwards.
+            self.invalidate_php_cache();
+            report.message = Some(format!("{} installed", entry.label));
+            report.warnings.push(
+                "The pool is not started automatically; use Start pool (or `systemctl enable --now` the unit) to serve it."
+                    .to_string(),
+            );
+        } else {
+            // Keep the real dnf (or helper) output in the app log so it can be
+            // inspected after the toast has gone.
+            let detail = report
+                .message
+                .clone()
+                .unwrap_or_else(|| "the install did not run".to_string());
+            logging::warn(&format!("installing {} failed: {detail}", entry.label));
+            report.message = Some(detail);
+            if outcome.operation == "rejected" {
+                report.warnings.push(
+                    "The privileged helper refused the plan. If Servora was just updated, rebuild the helper (npm run app:build) so it knows the install step."
+                        .to_string(),
+                );
+            }
+        }
+        Ok(report)
+    }
+
+    /// Rewrite every website that follows the global PHP version.
+    pub async fn apply_global_php_version(&self) -> AppResult<serde_json::Value> {
+        self.reconcile()?;
+        let store = self.store()?;
+        let targets: Vec<String> = store
+            .websites()
+            .iter()
+            .filter(|website| website.php_version.is_none())
+            .map(|website| website.id.clone())
+            .collect();
+
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
+        for id in targets {
+            let Some(website) = store.get(&id).cloned() else {
+                continue;
+            };
+            let input = WebsiteInput {
+                name: website.name.clone(),
+                domain: website.domain.clone(),
+                project_path: website.project_path.clone(),
+                document_root: Some(website.document_root.clone()),
+                project_type: Some(website.project_type.as_str().to_string()),
+                php_version: None,
+            };
+            match self.update(&id, &input).await {
+                Ok(report) if report.success => updated.push(website.name),
+                Ok(report) => failed.push(format!(
+                    "{}: {}",
+                    website.name,
+                    report
+                        .message
+                        .unwrap_or_else(|| "the change did not apply".into())
+                )),
+                Err(error) => failed.push(format!("{}: {}", website.name, error)),
+            }
+        }
+
+        Ok(serde_json::json!({
+            "updated": updated,
+            "failed": failed,
+            "total": store.len(),
+        }))
+    }
+
     fn writable_dirs(&self, project: &Path) -> Vec<String> {
         project::inspect(project)
             .map(|inspection| inspection.writable_dirs)
@@ -240,13 +720,31 @@ impl SiteService {
     }
 
     pub fn context(&self, existing_config: Option<String>) -> AppResult<SiteContext> {
+        self.context_with_php(existing_config, None)
+    }
+
+    /// Build the plan context for a website, pointed at the php-fpm pool its
+    /// PHP version resolves to.
+    pub fn context_with_php(
+        &self,
+        existing_config: Option<String>,
+        website_php: Option<&str>,
+    ) -> AppResult<SiteContext> {
+        let resolution = self.php_resolution(website_php);
         Ok(SiteContext {
             paths: self.paths.clone(),
             apache_user: self.apache_user(),
             home: std::env::var_os("HOME")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default(),
-            php_fpm_socket: self.php_socket(),
+            php_fpm_socket: resolution.socket.clone(),
+            // Only record a runtime when Apache really proxies to that pool.
+            // The selector (not the bare version) is stored so recovery can
+            // resolve it again.
+            php_version: resolution
+                .socket
+                .as_ref()
+                .and(resolution.effective_id.clone()),
             selinux: self.selinux_mode(),
             hosts_text: self.hosts_text()?,
             existing_config,
@@ -254,8 +752,8 @@ impl SiteService {
         })
     }
 
-    fn context_for(&self, project: &Path) -> AppResult<SiteContext> {
-        let mut context = self.context(None)?;
+    fn context_for(&self, project: &Path, website_php: Option<&str>) -> AppResult<SiteContext> {
+        let mut context = self.context_with_php(None, website_php)?;
         context.writable_dirs = self.writable_dirs(project);
         Ok(context)
     }
@@ -309,7 +807,7 @@ impl SiteService {
     ) -> AppResult<ConflictReport> {
         let resolved = input.resolve()?;
         let store = self.store()?;
-        let context = self.context_for(&resolved.project_path)?;
+        let context = self.context_for(&resolved.project_path, resolved.php_version.as_deref())?;
         Ok(check_conflicts(&resolved, &store, &context, ignore))
     }
 
@@ -345,9 +843,8 @@ impl SiteService {
         let store = self.store()?;
         let mut domains = Vec::new();
         for entry in hosts.entries() {
-            if !entry.managed {
-                continue;
-            }
+            // Unmanaged lines are listed too (read-only) so the page can show
+            // what other tools own; only Servora's own block is ever rewritten.
             let website = entry
                 .website
                 .as_deref()
@@ -358,7 +855,7 @@ impl SiteService {
                 "ip": entry.ip,
                 "website": website.map(|w| w.name.clone()),
                 "websiteId": website.map(|w| w.id.clone()),
-                "managed": true,
+                "managed": entry.managed,
                 "line": entry.line,
             }));
         }
@@ -379,7 +876,7 @@ impl SiteService {
         let resolved = input.resolve()?;
         let mut store = self.store()?;
 
-        let context = self.context_for(&resolved.project_path)?;
+        let context = self.context_for(&resolved.project_path, resolved.php_version.as_deref())?;
         let conflicts = check_conflicts(&resolved, &store, &context, None);
         if conflicts.name_taken {
             return Err(AppError::from(servora_core::CoreError::Duplicate(
@@ -406,6 +903,10 @@ impl SiteService {
             message: outcome.failure_message(),
         };
 
+        if let Some(warning) = self.php_resolution(resolved.php_version.as_deref()).warning {
+            report.warnings.push(warning);
+        }
+
         if outcome.success {
             let record = WebsiteStore::new_record(&resolved, WebsiteOrigin::Created, now_ms());
             store.insert(record.clone())?;
@@ -427,7 +928,7 @@ impl SiteService {
         let resolved = input.resolve()?;
         let mut store = self.store()?;
 
-        let context = self.context_for(&resolved.project_path)?;
+        let context = self.context_for(&resolved.project_path, resolved.php_version.as_deref())?;
         let conflicts = check_conflicts(&resolved, &store, &context, Some(&existing.id));
         if conflicts.name_taken {
             return Err(AppError::from(servora_core::CoreError::Duplicate(
@@ -454,6 +955,10 @@ impl SiteService {
             message: outcome.failure_message(),
         };
 
+        if let Some(warning) = self.php_resolution(resolved.php_version.as_deref()).warning {
+            report.warnings.push(warning);
+        }
+
         if outcome.success {
             let updated = Website {
                 id: existing.id.clone(),
@@ -462,6 +967,7 @@ impl SiteService {
                 project_path: resolved.project_path.display().to_string(),
                 document_root: resolved.document_root.display().to_string(),
                 project_type: resolved.project_type,
+                php_version: resolved.php_version.clone(),
                 origin: existing.origin,
                 created_at_ms: existing.created_at_ms,
                 updated_at_ms: now_ms(),
@@ -474,7 +980,106 @@ impl SiteService {
         Ok(report)
     }
 
-    pub async fn rename(&self, id: &str, domain: &str) -> AppResult<SiteOperationReport> {
+    /// Pin (or unpin, with `None`) the PHP runtime of one website.
+    ///
+    /// The whole record is replayed through the normal update plan, so the
+    /// VirtualHost, the marker and the FastCGI socket stay in sync.
+    pub async fn set_php_version(
+        &self,
+        id: &str,
+        php_version: Option<String>,
+    ) -> AppResult<SiteOperationReport> {
+        self.reconcile()?;
+        let existing = self
+            .store()?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AppError::from(servora_core::CoreError::NotFound(id.to_string())))?;
+
+        let php_version = match php_version.as_deref() {
+            Some(raw) => php::validate_selector(raw)?,
+            None => None,
+        };
+
+        let input = WebsiteInput {
+            name: existing.name.clone(),
+            domain: existing.domain.clone(),
+            project_path: existing.project_path.clone(),
+            document_root: Some(existing.document_root.clone()),
+            project_type: Some(existing.project_type.as_str().to_string()),
+            php_version,
+        };
+        self.update(id, &input).await
+    }
+
+    /// What the domain editor needs to know about a project's `.env`.
+    ///
+    /// Read-only: it never creates or edits the file, it only reports whether a
+    /// `APP_URL` line exists and what it currently holds, so the UI can offer
+    /// the option honestly (and hide it when there is nothing to update).
+    /// Open the project directory of one website in the desktop file manager.
+    ///
+    /// Only a path already stored for a Servora website is passed to
+    /// `xdg-open`, the process runs as the logged-in user (never root) and no
+    /// shell is involved, so there is nothing here a compromised page could use
+    /// to reach the rest of the filesystem.
+    pub fn open_project_folder(&self, id: &str) -> AppResult<String> {
+        let store = self.store()?;
+        let website = store
+            .get(id)
+            .ok_or_else(|| AppError::from(servora_core::CoreError::NotFound(id.to_string())))?;
+        let path = website.project();
+        if !path.is_dir() {
+            return Err(AppError::from(servora_core::CoreError::NotFound(format!(
+                "the project directory {}",
+                path.display()
+            ))));
+        }
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                AppError::from(servora_core::CoreError::Storage(format!(
+                    "the file manager could not be started: {error}"
+                )))
+            })?;
+        Ok(path.display().to_string())
+    }
+
+    pub fn env_view(&self, id: &str) -> AppResult<serde_json::Value> {
+        let store = self.store()?;
+        let website = store
+            .get(id)
+            .ok_or_else(|| AppError::from(servora_core::CoreError::NotFound(id.to_string())))?;
+        let path = envfile::env_path(&website.project());
+        let exists = path.exists();
+        let contents = if exists {
+            std::fs::read_to_string(&path).ok()
+        } else {
+            None
+        };
+        let app_url = contents.as_deref().and_then(envfile::app_url);
+        Ok(serde_json::json!({
+            "website": website.name,
+            "projectPath": website.project_path,
+            "projectType": website.project_type.as_str(),
+            "path": path.display().to_string(),
+            "exists": exists,
+            "readable": contents.is_some(),
+            "appUrl": app_url,
+            "suggested": website.url(),
+        }))
+    }
+
+    pub async fn rename(
+        &self,
+        id: &str,
+        domain: &str,
+        update_env: bool,
+    ) -> AppResult<SiteOperationReport> {
         self.reconcile()?;
         let existing = self
             .store()?
@@ -487,10 +1092,58 @@ impl SiteService {
             project_path: existing.project_path.clone(),
             document_root: Some(existing.document_root.clone()),
             project_type: Some(existing.project_type.as_str().to_string()),
+            php_version: existing.php_version.clone(),
         };
         let mut report = self.update(id, &input).await?;
         report.operation = "rename".into();
+
+        // The VirtualHost, hosts entry and record are already consistent; a
+        // failure here is reported as a warning and never rolls the rename back.
+        if report.success && update_env {
+            match self.update_app_url(id) {
+                Ok(Some((path, url))) => report.warnings.push(format!(
+                    "`APP_URL` in {} now points at {url}",
+                    path.display()
+                )),
+                Ok(None) => report.warnings.push(
+                    "`.env` already had the right `APP_URL`; nothing was written".to_string(),
+                ),
+                Err(error) => report.warnings.push(format!(
+                    "the domain changed but `.env` was not updated: {error}"
+                )),
+            }
+        }
         Ok(report)
+    }
+
+    /// Point the project's `APP_URL` at the domain stored for `id`.
+    ///
+    /// Returns the file that was written, or `None` when it already held the
+    /// right value. The file is rewritten in place so its inode, ownership,
+    /// mode and SELinux label stay untouched.
+    fn update_app_url(&self, id: &str) -> AppResult<Option<(std::path::PathBuf, String)>> {
+        let store = self.store()?;
+        let website = store
+            .get(id)
+            .ok_or_else(|| AppError::from(servora_core::CoreError::NotFound(id.to_string())))?;
+        let path = envfile::env_path(&website.project());
+        let url = website.url();
+        let contents = std::fs::read_to_string(&path).map_err(|error| {
+            AppError::from(servora_core::CoreError::Storage(format!(
+                "could not read {}: {error}",
+                path.display()
+            )))
+        })?;
+        let Some(updated) = envfile::set_app_url(&contents, &url) else {
+            return Ok(None);
+        };
+        std::fs::write(&path, updated).map_err(|error| {
+            AppError::from(servora_core::CoreError::Storage(format!(
+                "could not write {}: {error}",
+                path.display()
+            )))
+        })?;
+        Ok(Some((path, url)))
     }
 
     pub async fn remove(&self, id: &str) -> AppResult<SiteOperationReport> {
@@ -588,7 +1241,7 @@ impl SiteService {
         }
 
         let project_path = Path::new(&candidate.project_path);
-        let context = self.context_for(project_path)?;
+        let context = self.context_for(project_path, None)?;
         let existing =
             servora_core::storage::read_to_string_opt(Path::new(&candidate.config_path))?;
         let mut context = context;
@@ -616,6 +1269,7 @@ impl SiteService {
                 project_path: std::path::PathBuf::from(&candidate.project_path),
                 document_root: std::path::PathBuf::from(&candidate.document_root),
                 project_type: candidate.project_type,
+                php_version: None,
             };
             let record =
                 WebsiteStore::new_record(&resolved, WebsiteOrigin::ImportedSiteForge, now_ms());
@@ -737,6 +1391,7 @@ impl SiteService {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     fn service(tag: &str) -> SiteService {
         let root = std::env::temp_dir().join(format!("servora-sites-{}-{tag}", std::process::id()));
@@ -764,6 +1419,7 @@ mod tests {
             project_path: project.display().to_string(),
             document_root: None,
             project_type: None,
+            php_version: None,
         }
     }
 
@@ -786,6 +1442,7 @@ mod tests {
             document_root: project.join("public"),
             project_type: servora_core::project::ProjectType::Laravel,
             php_fpm_socket: None,
+            php_version: None,
         });
         fs::write(
             service
@@ -866,8 +1523,14 @@ mod tests {
 
         let payload = service.managed_domains().unwrap();
         let domains = payload["domains"].as_array().unwrap();
-        assert_eq!(domains.len(), 1);
-        assert_eq!(domains[0]["domain"], "e-perpus.test");
+        let managed: Vec<&serde_json::Value> = domains
+            .iter()
+            .filter(|entry| entry["managed"] == serde_json::Value::Bool(true))
+            .collect();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0]["domain"], "e-perpus.test");
+        // The localhost line stays in the payload, flagged as not Servora's.
+        assert!(domains.iter().any(|entry| entry["managed"] == false));
     }
 
     #[test]
@@ -900,6 +1563,80 @@ mod tests {
     }
 
     #[test]
+    fn pinning_a_php_version_rejects_bad_input_before_touching_the_system() {
+        let service = service("php-select");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Unknown website: reported as not found, no plan is built.
+        let missing = runtime.block_on(service.set_php_version("nope", Some("system".into())));
+        assert!(missing.is_err());
+
+        let mut store = service.store().unwrap();
+        let resolved = ResolvedWebsite {
+            id: "e-perpus".into(),
+            name: "e-perpus".into(),
+            domain: servora_core::domain::DomainName::parse("e-perpus.test").unwrap(),
+            project_path: std::path::PathBuf::from(&input(&service).project_path),
+            document_root: std::path::PathBuf::from(&input(&service).project_path).join("public"),
+            project_type: servora_core::project::ProjectType::Laravel,
+            php_version: None,
+        };
+        store
+            .insert(WebsiteStore::new_record(
+                &resolved,
+                WebsiteOrigin::Created,
+                now_ms(),
+            ))
+            .unwrap();
+        store.save().unwrap();
+
+        // A selector that could escape the pattern is refused up front.
+        let bad =
+            runtime.block_on(service.set_php_version("e-perpus", Some("8.2; rm -rf /".into())));
+        let error = bad.err().expect("an invalid selector must be rejected");
+        assert_eq!(error.code(), servora_core::errors::codes::INVALID_INPUT);
+        assert_eq!(
+            service
+                .store()
+                .unwrap()
+                .get("e-perpus")
+                .unwrap()
+                .php_version,
+            None
+        );
+
+        fs::remove_dir_all(service.paths().data_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn only_detected_runtimes_can_start_a_pool() {
+        let service = service("pool-unit");
+        let error = service
+            .php_pool_unit("not-a-runtime")
+            .expect_err("an unknown runtime must be refused");
+        assert_eq!(error.code(), servora_core::errors::codes::NOT_FOUND);
+
+        // phpenv entries have no unit: they must be refused with an explanation.
+        let inventory = service.php_inventory();
+        if let Some(phpenv) = inventory
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.source == servora_core::php::PhpSource::Phpenv)
+        {
+            let error = service
+                .php_pool_unit(&phpenv.id)
+                .expect_err("phpenv pools are not units");
+            assert_eq!(error.code(), servora_core::errors::codes::UNSUPPORTED);
+            assert!(error.to_string().contains("by hand"));
+        }
+
+        fs::remove_dir_all(service.paths().data_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn website_view_serialises_the_shape_the_frontend_expects() {
         let service = service("contract");
         let mut store = service.store().unwrap();
@@ -910,6 +1647,7 @@ mod tests {
             project_path: std::path::PathBuf::from(&input(&service).project_path),
             document_root: std::path::PathBuf::from(&input(&service).project_path).join("public"),
             project_type: servora_core::project::ProjectType::Laravel,
+            php_version: None,
         };
         let record = WebsiteStore::new_record(&resolved, WebsiteOrigin::Created, now_ms());
         store.insert(record).unwrap();
@@ -983,5 +1721,83 @@ mod tests {
         assert_eq!(candidate.name, "e-perpus");
         assert!(candidate.importable);
         assert_eq!(candidate.owner, "managed by siteForge");
+    }
+
+    #[test]
+    fn managed_domains_lists_foreign_hosts_lines_read_only() {
+        // The page must be able to show what another tool owns, because those
+        // lines are never rewritten by Servora.
+        let service = service("domains-list");
+        fs::write(
+            service.paths().hosts_file.clone(),
+            "127.0.0.1 localhost\n127.0.0.1 other-tool.test\n# BEGIN SERVORA MANAGED DOMAINS\n127.0.0.1 e-perpus.test e-perpus\n# END SERVORA MANAGED DOMAINS\n",
+        )
+        .unwrap();
+
+        let payload = service.managed_domains().unwrap();
+        let domains = payload["domains"].as_array().unwrap();
+        let foreign = domains
+            .iter()
+            .find(|entry| entry["domain"] == "other-tool.test")
+            .expect("the foreign line must be listed");
+        assert_eq!(foreign["managed"], false);
+        assert!(foreign["websiteId"].is_null());
+
+        let owned = domains
+            .iter()
+            .find(|entry| entry["domain"] == "e-perpus.test")
+            .expect("the managed line must be listed");
+        assert_eq!(owned["managed"], true);
+    }
+
+    #[test]
+    fn updating_app_url_rewrites_only_that_key() {
+        let service = service("app-url");
+        let root = service.paths().data_dir.parent().unwrap().to_path_buf();
+        let project = root.join("Work/e-perpus");
+        let env = project.join(".env");
+        fs::write(
+            &env,
+            "APP_NAME=e-perpus\nAPP_URL =http://old.test\nAPP_DEBUG=true\n",
+        )
+        .unwrap();
+
+        let mut store = service.store().unwrap();
+        store
+            .upsert(Website {
+                id: "e-perpus".into(),
+                name: "e-perpus".into(),
+                domain: "e-perpus.test".into(),
+                project_path: project.display().to_string(),
+                document_root: project.join("public").display().to_string(),
+                project_type: servora_core::project::ProjectType::Laravel,
+                php_version: None,
+                origin: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+        store.save().unwrap();
+
+        // Read-only inspection first: the file must not change yet.
+        let view = service.env_view("e-perpus").unwrap();
+        assert_eq!(view["exists"], true);
+        assert_eq!(view["appUrl"], "http://old.test");
+        assert_eq!(view["suggested"], "http://e-perpus.test");
+
+        let before = fs::metadata(&env).unwrap();
+        assert!(service.update_app_url("e-perpus").unwrap().is_some());
+        assert_eq!(
+            fs::read_to_string(&env).unwrap(),
+            "APP_NAME=e-perpus\nAPP_URL =http://e-perpus.test\nAPP_DEBUG=true\n"
+        );
+
+        // The write is in place, so mode and inode (and with them the SELinux
+        // label) survive.
+        let after = fs::metadata(&env).unwrap();
+        assert_eq!(before.permissions().mode(), after.permissions().mode());
+
+        // Nothing to do the second time: no rewrite, no warning.
+        assert!(service.update_app_url("e-perpus").unwrap().is_none());
     }
 }

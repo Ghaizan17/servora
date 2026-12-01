@@ -60,6 +60,7 @@ fn import_the_requested_domains() {
                         )
                         .to_string(),
                     ),
+                    php_version: website.php_version.clone(),
                 };
                 let refreshed = runtime
                     .block_on(service.update(&website.id, &input))

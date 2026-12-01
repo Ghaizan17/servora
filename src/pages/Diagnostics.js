@@ -5,10 +5,11 @@
  * action, which goes through the helper and Polkit like every other write.
  */
 
-import { api, ServoraError } from "../lib/ipc.js";
+import { api, onPlanProgress, ServoraError } from "../lib/ipc.js";
 import { icons } from "../lib/icons.js";
 import { escapeHtml } from "../lib/format.js";
 import { inlineSpinner, placeholder } from "../components/ui.js";
+import { copyToClipboard, openPhpInstallDialog } from "../components/phpInstall.js";
 import { toast, toastError } from "../components/toast.js";
 
 const STATUS_STYLE = {
@@ -18,9 +19,39 @@ const STATUS_STYLE = {
   notApplicable: { className: "state-inactive", icon: icons.info, label: "Not applicable" },
 };
 
+/** Which group a check belongs to, decided from its stable id. */
+function checkGroup(id) {
+  const value = String(id ?? "");
+  if (value.startsWith("apache")) return "Apache";
+  if (value.startsWith("php")) return "PHP";
+  if (value.startsWith("mariadb")) return "Database";
+  if (value.startsWith("selinux")) return "Security";
+  if (value.startsWith("helper") || value.startsWith("polkit")) return "Privileges";
+  if (value.startsWith("hosts")) return "Hosts file";
+  return "System";
+}
+
+/** Short "what to do next" line shown only while a check is not passing. */
+const CHECK_GUIDANCE = {
+  "apache-installed": "Install Apache, then reload this page so the remaining checks can run.",
+  "apache-running": "Start the unit from the Dashboard (Polkit will ask), then check Logs if it fails again.",
+  "apache-config": "Fix the reported line in /etc/httpd/conf.d and reload Apache from the Dashboard.",
+  "php-installed": "Install a PHP runtime from the PHP page; the distribution package is the simplest choice.",
+  "php-fpm": "Start the pool from the PHP page so Apache has a FastCGI socket to proxy to.",
+  "php-extensions": "Install the missing extensions; a framework page answers HTTP 500 without them.",
+  mariadb: "Start MariaDB from the Dashboard and check the Logs page for the first error in the journal.",
+  selinux: "Servora never disables SELinux: restore the file contexts from the Websites page instead.",
+  helper: "Use “Update helper” on the PHP page to copy the helper that ships with this build.",
+  "hosts-file": "Check that /etc/hosts is readable and that the Servora block markers are intact.",
+};
+
 export function Diagnostics() {
   const element = document.createElement("div");
   element.className = "flex min-h-0 flex-1 flex-col gap-4";
+
+  /** Progress strip of the install that is running, if any. */
+  let activeProgress = null;
+  const stopProgress = onPlanProgress((event) => activeProgress?.apply(event));
 
   element.innerHTML = `
     <div class="flex flex-wrap items-center gap-2">
@@ -48,6 +79,11 @@ export function Diagnostics() {
   let report = null;
   let environment = null;
   let busy = false;
+  // Install recipes for the PHP checks, fetched once with the first reload.
+  let phpHints = [];
+
+  /** Checks whose failure means "install PHP". */
+  const isPhpCheck = (id) => typeof id === "string" && id.startsWith("php");
 
   function statusBadge(status) {
     const style = STATUS_STYLE[status] ?? STATUS_STYLE.notApplicable;
@@ -81,7 +117,7 @@ export function Diagnostics() {
       warn: "border-warn/40 bg-warn/10 text-warn",
       ok: "border-ok/40 bg-ok/10 text-ok",
     };
-    banner.className = `mb-3 flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3 text-[12.5px] ${toneClasses[tone]}`;
+    banner.className = `mb-4 flex flex-wrap items-center gap-3 rounded-[var(--radius-card)] border px-4 py-3 text-[12.5px] ${toneClasses[tone]}`;
     banner.innerHTML = `
       <span class="font-medium">${
         summary.failed > 0
@@ -90,30 +126,89 @@ export function Diagnostics() {
             ? `${summary.warnings} warning${summary.warnings === 1 ? "" : "s"}`
             : "Everything looks healthy"
       }</span>
-      <span class="text-muted">${summary.passed} passed · ${summary.warnings} warning${summary.warnings === 1 ? "" : "s"} · ${summary.failed} failed · ${summary.total} total</span>
-      <button data-role="copy" class="btn btn-ghost ml-auto">${icons.copy(13)} Copy report</button>
+      <span class="text-muted">${summary.passed} passed · ${summary.warnings} warning${summary.warnings === 1 ? "" : "s"} · ${summary.failed} failed</span>
+      <button data-role="copy" class="btn btn-ghost ml-auto">${icons.copy(14)} Copy report</button>
     `;
     body.append(banner);
     banner.querySelector('[data-role="copy"]').addEventListener("click", copyReport);
 
     const list = document.createElement("div");
-    list.className = "grid gap-2";
+    list.className = "grid gap-4";
+
+    // Checks are grouped by area so a failure is read in context instead of as
+    // one long list; the order of the groups follows the stack Servora uses.
+    const groups = new Map();
     for (const check of checks) {
-      const row = document.createElement("article");
-      row.className = "card px-4 py-3";
-      row.innerHTML = `
-        <div class="flex flex-wrap items-center gap-2">
-          <h3 class="text-[13px] font-semibold text-ink">${escapeHtml(check.label)}</h3>
-          ${statusBadge(check.status)}
-        </div>
-        <p class="mt-1 text-[12px] leading-relaxed text-ink-soft">${escapeHtml(check.detail)}</p>
-        ${
-          check.remediation
-            ? `<p class="mt-1.5 rounded-lg border border-line bg-panel-soft px-2.5 py-1.5 font-mono text-[11.5px] text-muted">${escapeHtml(check.remediation)}</p>`
-            : ""
-        }
-      `;
-      list.append(row);
+      const name = checkGroup(check.id);
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(check);
+    }
+
+    for (const [name, group] of groups) {
+      const failed = group.filter((check) => check.status === "failed").length;
+      const warned = group.filter((check) => check.status === "warning").length;
+      const section = document.createElement("section");
+      section.className = "card overflow-hidden";
+      section.innerHTML = `
+        <header class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2">
+          <h2 class="section-title">${escapeHtml(name)}</h2>
+          <span class="text-[11px] text-muted">${group.length} check${group.length === 1 ? "" : "s"}</span>
+          <span class="ml-auto flex items-center gap-3">
+            ${failed ? `<span class="badge state-failed"><span class="dot"></span>${failed} failed</span>` : ""}
+            ${!failed && warned ? `<span class="badge state-pending"><span class="dot"></span>${warned} warning</span>` : ""}
+          </span>
+        </header>
+        <div class="divide-y divide-line/60" data-role="group"></div>`;
+      const rows = section.querySelector('[data-role="group"]');
+
+      for (const check of group) {
+        const row = document.createElement("article");
+        row.className = "px-4 py-3";
+        row.innerHTML = `
+          <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h3 class="text-[13px] font-medium text-ink">${escapeHtml(check.label)}</h3>
+            ${statusBadge(check.status)}
+          </div>
+          <p class="mt-0.5 text-[12px] leading-relaxed text-ink-soft">${escapeHtml(check.detail)}</p>
+          ${
+            check.remediation
+              ? `<div class="mt-1.5 flex items-center gap-1.5">
+                   <code class="min-w-0 flex-1 truncate font-mono text-[11.5px] leading-relaxed text-muted" title="${escapeHtml(check.remediation)}">${escapeHtml(check.remediation)}</code>
+                   <button type="button" data-role="copy-fix" class="chip" title="Copy this command">${icons.copy(14)}<span>Copy</span></button>
+                 </div>`
+              : ""
+          }
+          ${
+            check.status !== "passed" && CHECK_GUIDANCE[check.id]
+              ? `<p class="mt-1 text-[11.5px] leading-relaxed text-warn">${escapeHtml(CHECK_GUIDANCE[check.id])}</p>`
+              : ""
+          }
+          ${
+            isPhpCheck(check.id) && check.status !== "passed"
+              ? `<div class="mt-2 flex flex-wrap items-center gap-1">
+                   <button type="button" data-role="install-php" class="chip chip-ok">${icons.download(14)}<span>Install PHP</span></button>
+                   <button type="button" data-role="install-php-copy" class="chip" title="Copy the command instead">${icons.copy(14)}<span>Copy command</span></button>
+                 </div>`
+              : ""
+          }
+        `;
+        row
+          .querySelector('[data-role="install-php"]')
+          ?.addEventListener("click", (event) => installPhp(event.currentTarget));
+        row
+          .querySelector('[data-role="install-php-copy"]')
+          ?.addEventListener("click", () => openPhpInstallDialog({ hints: phpHints, onReload: () => loadChecks() }));
+        row.querySelector('[data-role="copy-fix"]')?.addEventListener("click", async () => {
+          const ok = await copyToClipboard(check.remediation);
+          toast(
+            ok
+              ? { tone: "success", title: "Command copied", timeout: 2000 }
+              : { tone: "error", title: "Clipboard unavailable", message: check.remediation },
+          );
+        });
+        rows.append(row);
+      }
+      list.append(section);
     }
     body.append(list);
   }
@@ -126,7 +221,7 @@ export function Diagnostics() {
     }
 
     const intro = document.createElement("div");
-    intro.className = `mb-3 rounded-xl border px-4 py-3 text-[12.5px] ${
+    intro.className = `mb-4 rounded-[var(--radius-card)] border px-4 py-3 text-[12.5px] ${
       environment.ready
         ? "border-ok/40 bg-ok/10 text-ok"
         : "border-warn/40 bg-warn/10 text-warn"
@@ -145,15 +240,27 @@ export function Diagnostics() {
       card.innerHTML = `
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-${component.status === "passed" ? "ok" : component.status === "failed" ? "err" : "warn"}">${style.icon(14)}</span>
-          <h3 class="text-[13px] font-semibold text-ink">${escapeHtml(component.label)}</h3>
+          <h3 class="text-[13px] font-medium text-ink">${escapeHtml(component.label)}</h3>
         </div>
         <p class="text-[11.5px] leading-relaxed text-muted">${escapeHtml(component.detail)}</p>
         ${
           component.package
-            ? `<code class="mt-1 block truncate rounded-lg border border-line bg-panel-soft px-2.5 py-1.5 font-mono text-[11px] text-ink-soft" title="${escapeHtml(component.package)}">sudo dnf install ${escapeHtml(component.package)}</code>`
+            ? `<div class="mt-1 flex items-start gap-1.5">
+                 <code class="min-w-0 flex-1 truncate rounded-lg border border-line bg-panel-soft px-2.5 py-1.5 font-mono text-[11px] text-ink-soft" title="${escapeHtml(`sudo dnf install ${component.package}`)}">sudo dnf install ${escapeHtml(component.package)}</code>
+                 <button type="button" data-role="copy-package" data-command="${escapeHtml(`sudo dnf install ${component.package}`)}" class="chip" title="Copy command">${icons.copy(14)}<span>Copy</span></button>
+               </div>`
             : ""
         }
       `;
+      card.querySelector('[data-role="copy-package"]')?.addEventListener("click", async (event) => {
+        const command = event.currentTarget.dataset.command;
+        const ok = await copyToClipboard(command);
+        toast(
+          ok
+            ? { tone: "success", title: "Command copied", timeout: 2000 }
+            : { tone: "error", title: "Clipboard unavailable", message: command, timeout: 9000 },
+        );
+      });
       grid.append(card);
     }
     body.append(grid);
@@ -168,6 +275,15 @@ export function Diagnostics() {
   async function loadChecks() {
     report = null;
     render();
+    // Recipes are a nice-to-have: a failure here must not break the checks.
+    api
+      .getPhpRuntimes()
+      .then((info) => {
+        phpHints = info?.installHints ?? [];
+      })
+      .catch(() => {
+        phpHints = [];
+      });
     try {
       report = await api.getDiagnostics();
     } catch (error) {
@@ -185,6 +301,108 @@ export function Diagnostics() {
       return;
     }
     render();
+  }
+
+  /** Install the distribution PHP-FPM through the privileged helper. */
+  async function installPhp(button) {
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.lastElementChild.textContent = "Installing…";
+    const progress = attachInstallProgress(button);
+    toast({
+      tone: "info",
+      title: "Installing PHP-FPM",
+      message: "Approve the Polkit prompt if it appears; dnf can take a minute.",
+      timeout: 8000,
+    });
+    try {
+      const report = await api.installPhpVersion("system");
+      if (report?.success === false) {
+        progress.finish({ failed: true });
+        toast({
+          tone: "error",
+          title: "PHP-FPM could not be installed",
+          message: report?.message ?? "dnf reported an error",
+          hint: "Use Copy command and run it in a terminal instead.",
+          timeout: 12000,
+        });
+      } else {
+        progress.finish({});
+        toast({
+          tone: "success",
+          title: "PHP-FPM installed",
+          message: "The checks are re-run now; the pool may still need starting.",
+          timeout: 5200,
+        });
+      }
+    } catch (error) {
+      progress.finish({ failed: true });
+      toastError(error, "Could not install PHP-FPM");
+    } finally {
+      button.disabled = false;
+      button.lastElementChild.textContent = "Install PHP";
+      await loadChecks();
+    }
+  }
+
+  /**
+   * Thin progress strip under the Install button, fed by the helper's step
+   * events. Re-rendering the checks removes it, so updates check `isConnected`.
+   */
+  function attachInstallProgress(button) {
+    const strip = document.createElement("div");
+    strip.className = "mt-2";
+    strip.innerHTML = `
+      <div class="flex items-baseline justify-between gap-2 text-[11.5px] text-muted">
+        <span data-role="progress-label">Waiting for authorization…</span>
+        <span data-role="progress-step" class="flex-none font-mono"></span>
+      </div>
+      <div class="progress-track mt-1 h-1.5" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div data-role="progress-bar" class="progress-bar is-working" style="width: 6%"></div>
+      </div>
+    `;
+    button.parentElement?.after(strip);
+
+    const bar = strip.querySelector('[data-role="progress-bar"]');
+    const label = strip.querySelector('[data-role="progress-label"]');
+    const step = strip.querySelector('[data-role="progress-step"]');
+    const state = { total: 0, finished: 0, startedAt: Date.now(), done: false };
+
+    const tick = setInterval(() => {
+      if (!strip.isConnected) {
+        clearInterval(tick);
+        return;
+      }
+      const seconds = Math.round((Date.now() - state.startedAt) / 1000);
+      step.textContent = `${state.total ? `step ${Math.min(state.finished + 1, state.total)}/${state.total} · ` : ""}${seconds}s`;
+    }, 1000);
+
+    activeProgress = {
+      strip,
+      apply(event) {
+        state.total = Number(event.total) || state.total;
+        if (event.description) label.textContent = event.description;
+        if (event.state === "finished") {
+          state.finished = Math.max(state.finished, Number(event.index) || 0);
+        }
+        const percent = state.total
+          ? Math.min(100, Math.round((state.finished / state.total) * 100))
+          : 6;
+        bar.style.width = `${percent}%`;
+        bar.classList.toggle("is-working", percent < 100);
+      },
+      finish({ failed = false } = {}) {
+        state.done = true;
+        clearInterval(tick);
+        bar.style.width = failed ? bar.style.width : "100%";
+        bar.classList.remove("is-working");
+        bar.classList.add(failed ? "is-failed" : "is-done");
+        label.textContent = failed ? "Failed" : "Done";
+        setTimeout(() => strip.remove(), failed ? 2400 : 900);
+        if (activeProgress && activeProgress.strip === strip) activeProgress = null;
+      },
+    };
+    return activeProgress;
   }
 
   async function loadEnvironment() {
@@ -296,8 +514,28 @@ export function Diagnostics() {
 
   return {
     element,
+    refresh: () => (view === "checks" ? loadChecks() : loadEnvironment()),
+    commands: () => [
+      {
+        label: "Run the health checks",
+        group: "Diagnostics",
+        icon: icons.stethoscope,
+        run: () => loadChecks(),
+      },
+      {
+        label: "Copy the diagnostics report",
+        group: "Diagnostics",
+        icon: icons.copy,
+        run: () => copyReport(),
+      },
+      { label: "Reload the environment matrix", group: "Diagnostics", icon: icons.refresh, run: () => loadEnvironment() },
+    ],
     mount() {
       loadChecks();
+    },
+    unmount() {
+      stopProgress();
+      activeProgress = null;
     },
   };
 }

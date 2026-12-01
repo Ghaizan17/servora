@@ -81,6 +81,13 @@ export function createWebsiteForm({ mode = "create", initial = null } = {}) {
         control: `<div data-role="type" id="sf-type"></div>`,
       })}
     </div>
+
+    ${field({
+      id: "sf-php",
+      label: "PHP version",
+      control: `<div data-role="php" id="sf-php" class="w-full"></div>`,
+      hint: "Pick a runtime for this project, or follow the global version from Settings.",
+    })}
     <p data-role="warnings" class="hidden rounded-xl border border-warn/40 bg-warn/10 px-3.5 py-2.5 text-[12px] leading-relaxed text-warn"></p>
   `;
 
@@ -89,6 +96,7 @@ export function createWebsiteForm({ mode = "create", initial = null } = {}) {
   const domain = element.querySelector('[data-role="domain"]');
   const root = element.querySelector('[data-role="root"]');
   const typeSlot = element.querySelector('[data-role="type"]');
+  const phpSlot = element.querySelector('[data-role="php"]');
   const type = select({
     options: Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
     value: initial?.projectType ?? "unknown",
@@ -100,6 +108,46 @@ export function createWebsiteForm({ mode = "create", initial = null } = {}) {
   const detectionText = element.querySelector('[data-role="detection-text"]');
   const warnings = element.querySelector('[data-role="warnings"]');
   const domainStatus = element.querySelector('[data-role="domain-status"]');
+
+  // Filled in once the runtimes are known; until then the form keeps the
+  // website's stored value so saving cannot silently drop it.
+  let phpSelect = null;
+  let phpVersion = initial?.phpVersion ?? null;
+
+  async function loadPhp() {
+    let info;
+    try {
+      info = await api.getPhpRuntimes();
+    } catch {
+      phpSlot.innerHTML = `<p class="text-[11.5px] text-muted">PHP runtimes could not be read; the global version will be used.</p>`;
+      return;
+    }
+    const effective = (info.runtimes ?? []).find((runtime) => runtime.id === info.effectiveId);
+    phpSelect = select({
+      options: [
+        { value: "", label: `Use global${effective ? ` (${effective.version})` : ""}` },
+        ...(info.runtimes ?? []).map((runtime) => ({
+          value: runtime.id,
+          label: `${runtime.label}${runtime.poolReady ? "" : " · no pool"}`,
+        })),
+      ],
+      value: phpVersion ?? "",
+      ariaLabel: "PHP version",
+      block: true,
+      onChange: (value) => {
+        phpVersion = value || null;
+        const runtime = (info.runtimes ?? []).find((candidate) => candidate.id === value);
+        const hint = phpSlot.parentElement?.querySelector('[data-hint="sf-php"]');
+        if (hint) {
+          hint.textContent = runtime && !runtime.poolReady
+            ? `${runtime.label} has no running php-fpm pool yet, so Apache keeps its default handler.`
+            : "Pick a runtime for this project, or follow the global version from Settings.";
+        }
+      },
+    });
+    phpSlot.replaceChildren(phpSelect.element);
+  }
+  loadPhp();
 
   let nameTouched = Boolean(initial?.name);
   let domainTouched = Boolean(initial?.domain);
@@ -245,6 +293,7 @@ export function createWebsiteForm({ mode = "create", initial = null } = {}) {
         projectPath: path.value.trim(),
         documentRoot: root.value.trim() || null,
         projectType: type.getValue() || null,
+        phpVersion: phpSelect ? phpSelect.getValue() || null : phpVersion,
       };
     },
     validate() {

@@ -44,6 +44,27 @@ which step failed and whether the rollback completed.
 
 Detection is filesystem-only: no Composer, PHP or network access is involved.
 
+## PHP version
+
+The create and edit dialogs carry a **PHP version** field.
+
+- *Use global (x.y)* leaves the website following **Settings → PHP runtime**.
+- Picking a runtime pins `phpVersion` in `websites.json`; the list shows a
+  `PHP x.y` badge and the details panel a `PHP` row (`8.2 (live)` when the file
+  on disk carries the `# php: 8.2` marker).
+- Servora writes `SetHandler "proxy:unix:<socket>|fcgi://localhost"` for the
+  matching pool and only when that socket exists. A runtime without a running
+  pool is listed as *· no pool*; choosing it keeps Apache on its default handler
+  and the report says so instead of silently serving the wrong PHP.
+- Changing the version re-renders the VirtualHost through the normal plan
+  (write → `configtest` → reload). No service is restarted.
+
+The **PHP** page in the sidebar is the shortcut: it lists every runtime, lets you
+change the global version, and has one dropdown per website for the same pin —
+no need to open the edit dialog. See
+[PHP versions](../README.md#php-versions) for how each source is discovered and
+what phpenv can and cannot do.
+
 ## Editing
 
 **Edit** reopens the same form with the current values. Changing the domain

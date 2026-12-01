@@ -9,7 +9,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -17,9 +17,11 @@ use servora_core::plan::{Plan, PlanOutcome};
 
 use crate::error::{AppError, AppResult};
 use crate::services::logging;
+use crate::services::progress;
 
-/// How long an authenticated helper run may take (includes Apache reload).
-const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long an authenticated helper run may take (includes a package install and
+/// the Apache reload).
+const HELPER_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// pkexec exit codes documented in `pkexec(1)`.
 const PKEXEC_AUTH_FAILED: i32 = 126;
@@ -68,8 +70,38 @@ pub async fn apply(plan: &Plan, helper_path: &std::path::Path) -> AppResult<Plan
         stdin.shutdown().await.ok();
     }
 
-    let output = match timeout(HELPER_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
+    // stderr is read line by line: progress lines go straight to the UI, the rest
+    // is kept for error reporting. stdout is the JSON outcome and stays buffered.
+    let stderr_stream = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut rest = String::new();
+        let Some(stream) = stderr_stream else {
+            return rest;
+        };
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match line.strip_prefix(progress::PROGRESS_PREFIX) {
+                Some(payload) => progress::plan_step(payload),
+                None => {
+                    rest.push_str(&line);
+                    rest.push('\n');
+                }
+            }
+        }
+        rest
+    });
+
+    let stdout_stream = child.stdout.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buffer = String::new();
+        if let Some(mut stream) = stdout_stream {
+            stream.read_to_string(&mut buffer).await.ok();
+        }
+        buffer
+    });
+
+    let status = match timeout(HELPER_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status.code(),
         Ok(Err(err)) => {
             return Err(AppError::from(servora_core::CoreError::HelperFailed(
                 format!("the helper could not be waited for: {err}"),
@@ -84,9 +116,8 @@ pub async fn apply(plan: &Plan, helper_path: &std::path::Path) -> AppResult<Plan
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let status = output.status.code();
+    let stdout = stdout_task.await.unwrap_or_default().trim().to_string();
+    let stderr = stderr_task.await.unwrap_or_default().trim().to_string();
 
     if !stderr.is_empty() {
         logging::warn(&format!("servora-helper: {stderr}"));

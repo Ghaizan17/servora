@@ -65,6 +65,15 @@ export function openModal({
       ${icons.x(16)}
     </button>
   `;
+  // The header close button sits outside the footer action list, so it needs
+  // its own listener; without it the icon is inert.
+  header
+    .querySelector("[data-modal-close]")
+    ?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      closeModal();
+    });
 
   const bodyNode = document.createElement("div");
   bodyNode.className = "px-6 py-5";

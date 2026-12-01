@@ -38,7 +38,8 @@ pub fn info() -> AuthorizationInfo {
         notes: vec![
             "Servora never runs as root and never stores credentials.".to_string(),
             "Service control is sent to systemd over the system bus; systemd asks Polkit for approval.".to_string(),
-            "Only httpd.service, php-fpm.service and mariadb.service can be addressed.".to_string(),
+            "Only httpd.service, php-fpm.service and mariadb.service can be addressed, plus the pool unit of a PHP version found on this machine (`phpXY-php-fpm.service`).".to_string(),
+            "Installing PHP runs `dnf install -y` through the helper with a fixed package allowlist (php, php-fpm, phpNN-php-fpm, phpNN-php-cli, the Remi release RPM); no other package can be installed.".to_string(),
             "Arguments are fixed in Rust. No shell is involved and no command text comes from the UI."
                 .to_string(),
         ],

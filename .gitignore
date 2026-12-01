@@ -25,3 +25,4 @@ src-tauri/gen/schemas/
 
 # local scratch (screenshots, clips)
 .scratch/
+unslop/

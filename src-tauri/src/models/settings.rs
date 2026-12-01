@@ -13,6 +13,14 @@ pub const MIN_LOG_LINES: u32 = 50;
 pub const MAX_LOG_LINES: u32 = 5000;
 pub const DEFAULT_LOG_LINES: u32 = 300;
 
+/// Interface text scale, as a percentage of the default size.
+///
+/// The whole webview is zoomed, so padding and icons grow with the text and a
+/// large setting never clips a label.
+pub const MIN_FONT_SCALE_PERCENT: u16 = 85;
+pub const MAX_FONT_SCALE_PERCENT: u16 = 150;
+pub const DEFAULT_FONT_SCALE_PERCENT: u16 = 100;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -27,11 +35,18 @@ pub enum Theme {
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub theme: Theme,
+    /// Interface text scale in percent (`100` is the default size).
+    pub font_scale_percent: u16,
     pub auto_refresh: bool,
     pub refresh_interval_ms: u64,
     pub minimize_to_tray: bool,
     pub start_minimized: bool,
     pub show_notifications: bool,
+    /// Ask before the window closes or the application quits.
+    pub confirm_on_close: bool,
+    /// PHP runtime selector used by websites that do not pin one (`None` = auto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub php_version: Option<String>,
     pub log_line_limit: u32,
 }
 
@@ -39,11 +54,14 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: Theme::Dark,
+            font_scale_percent: DEFAULT_FONT_SCALE_PERCENT,
             auto_refresh: true,
             refresh_interval_ms: DEFAULT_REFRESH_INTERVAL_MS,
             minimize_to_tray: true,
             start_minimized: false,
             show_notifications: true,
+            confirm_on_close: true,
+            php_version: None,
             log_line_limit: DEFAULT_LOG_LINES,
         }
     }
@@ -80,6 +98,18 @@ impl AppSettings {
             ));
             self.log_line_limit = MAX_LOG_LINES;
         }
+        if self.font_scale_percent < MIN_FONT_SCALE_PERCENT {
+            problems.push(format!(
+                "Text scale was raised to the minimum of {MIN_FONT_SCALE_PERCENT}%."
+            ));
+            self.font_scale_percent = MIN_FONT_SCALE_PERCENT;
+        }
+        if self.font_scale_percent > MAX_FONT_SCALE_PERCENT {
+            problems.push(format!(
+                "Text scale was lowered to the maximum of {MAX_FONT_SCALE_PERCENT}%."
+            ));
+            self.font_scale_percent = MAX_FONT_SCALE_PERCENT;
+        }
 
         problems
     }
@@ -96,6 +126,14 @@ impl AppSettings {
             return Err(format!(
                 "Log line limit must be between {MIN_LOG_LINES} and {MAX_LOG_LINES}"
             ));
+        }
+        if !(MIN_FONT_SCALE_PERCENT..=MAX_FONT_SCALE_PERCENT).contains(&self.font_scale_percent) {
+            return Err(format!(
+                "Text scale must be between {MIN_FONT_SCALE_PERCENT}% and {MAX_FONT_SCALE_PERCENT}%"
+            ));
+        }
+        if let Some(version) = &self.php_version {
+            servora_core::php::validate_selector(version).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -194,6 +232,9 @@ mod tests {
         assert_eq!(settings.refresh_interval_ms, DEFAULT_REFRESH_INTERVAL_MS);
         assert_eq!(settings.theme, Theme::Dark);
         assert!(settings.auto_refresh);
+        assert!(settings.show_notifications);
+        assert!(settings.confirm_on_close);
+        assert!(settings.php_version.is_none());
         assert!(settings.validate().is_ok());
     }
 
@@ -229,6 +270,36 @@ mod tests {
     }
 
     #[test]
+    fn text_scale_is_clamped_and_round_trips() {
+        assert_eq!(
+            AppSettings::default().font_scale_percent,
+            DEFAULT_FONT_SCALE_PERCENT
+        );
+
+        let mut too_small = AppSettings {
+            font_scale_percent: 10,
+            ..AppSettings::default()
+        };
+        assert!(too_small.validate().is_err());
+        too_small.validate_and_repair();
+        assert_eq!(too_small.font_scale_percent, MIN_FONT_SCALE_PERCENT);
+
+        let mut too_large = AppSettings {
+            font_scale_percent: 900,
+            ..AppSettings::default()
+        };
+        assert!(too_large.validate().is_err());
+        too_large.validate_and_repair();
+        assert_eq!(too_large.font_scale_percent, MAX_FONT_SCALE_PERCENT);
+
+        let json = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(json.contains("\"fontScalePercent\":100"), "{json}");
+        // Config files written before the setting existed use the default size.
+        let old: AppSettings = serde_json::from_str("{\"theme\":\"light\"}").unwrap();
+        assert_eq!(old.font_scale_percent, DEFAULT_FONT_SCALE_PERCENT);
+    }
+
+    #[test]
     fn serialization_roundtrip_uses_camel_case() {
         let settings = AppSettings::default();
         let json = serde_json::to_string_pretty(&settings).unwrap();
@@ -243,6 +314,10 @@ mod tests {
         let settings: AppSettings = serde_json::from_str("{\"theme\":\"light\"}").unwrap();
         assert_eq!(settings.theme, Theme::Light);
         assert_eq!(settings.refresh_interval_ms, DEFAULT_REFRESH_INTERVAL_MS);
+        // Config files written before the close prompt existed still ask.
+        assert!(settings.confirm_on_close);
+        // And files written before PHP selection existed use the automatic runtime.
+        assert!(settings.php_version.is_none());
     }
 
     #[test]

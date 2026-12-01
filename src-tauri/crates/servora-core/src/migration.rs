@@ -292,6 +292,7 @@ pub fn import_plan(
         document_root: document_root.clone(),
         project_type: candidate.project_type,
         php_fpm_socket: ctx.php_fpm_socket.clone(),
+        php_version: ctx.php_version.clone(),
     };
     let rendered = virtualhost::render(&spec);
     virtualhost::validate(&rendered, &domain)?;
@@ -479,6 +480,7 @@ mod tests {
             apache_user: "apache".into(),
             home: paths.data_dir.parent().unwrap().to_path_buf(),
             php_fpm_socket: None,
+            php_version: None,
             selinux: SelinuxMode::Disabled,
             hosts_text: hosts.clone(),
             existing_config: Some(fs::read_to_string(&candidate.config_path).unwrap()),
@@ -522,6 +524,7 @@ mod tests {
                     .display()
                     .to_string(),
                 project_type: ProjectType::Laravel,
+                php_version: None,
                 origin: Some(crate::website::WebsiteOrigin::ImportedSiteForge),
                 created_at_ms: 1,
                 updated_at_ms: 1,

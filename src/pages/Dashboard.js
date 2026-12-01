@@ -20,6 +20,7 @@ import { icons } from "../lib/icons.js";
 import { getSettings, subscribe } from "../lib/store.js";
 import { inlineSpinner, placeholder } from "../components/ui.js";
 import { notify, toast, toastError } from "../components/toast.js";
+import { skeletonRows } from "../components/skeleton.js";
 
 const CARD_ORDER = ["httpd", "php-fpm", "mariadb"];
 
@@ -29,48 +30,39 @@ class ServiceCard {
     this.status = null;
     this.busy = false;
     this.element = document.createElement("article");
-    this.element.className =
-      "card relative flex flex-col gap-4 p-4 transition-colors";
+    this.element.className = "service-card relative flex flex-col gap-3 p-4 transition-colors";
     this.element.dataset.service = service.id;
+    this.element.dataset.state = "unknown";
     this.element.innerHTML = `
       <header class="flex items-start justify-between gap-3">
-        <div class="flex min-w-0 items-center gap-3">
-          <span class="grid h-9 w-9 flex-none place-items-center rounded-xl border border-line bg-panel-soft text-accent">
-            ${icons.server(17)}
-          </span>
-          <div class="min-w-0">
-            <h3 class="truncate text-[14px] font-semibold text-ink" title="${escapeHtml(service.name)}">${escapeHtml(service.name)}</h3>
-            <p class="truncate font-mono text-[11px] text-muted">${escapeHtml(service.unit)}</p>
-          </div>
+        <div class="min-w-0">
+          <h3 class="truncate text-[13.5px] font-medium text-ink" title="${escapeHtml(service.name)}">${escapeHtml(service.name)}</h3>
+          <p class="truncate font-mono text-[11px] text-muted">${escapeHtml(service.unit)}</p>
         </div>
         <span data-role="badge" class="badge state-inactive">
           <span class="dot"></span><span data-role="state">Unknown</span>
         </span>
       </header>
 
-      <dl class="grid grid-cols-2 gap-2 text-[11.5px]">
-        <div class="rounded-lg border border-line/70 bg-panel-soft/60 px-2.5 py-2">
-          <dt class="text-muted">Sub-state</dt>
-          <dd data-role="substate" class="mt-0.5 truncate font-mono text-[11.5px] text-ink-soft">—</dd>
-        </div>
-        <div class="rounded-lg border border-line/70 bg-panel-soft/60 px-2.5 py-2">
-          <dt class="text-muted">Unit file</dt>
-          <dd data-role="unitfile" class="mt-0.5 truncate font-mono text-[11.5px] text-ink-soft">—</dd>
-        </div>
+      <dl class="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1 text-[11.5px]">
+        <dt class="text-muted">Sub-state</dt>
+        <dd data-role="substate" class="truncate font-mono text-ink-soft">—</dd>
+        <dt class="text-muted">Unit file</dt>
+        <dd data-role="unitfile" class="truncate font-mono text-ink-soft">—</dd>
       </dl>
 
-      <p data-role="notice" class="hidden rounded-lg border border-err/40 bg-err/10 px-2.5 py-2 text-[11.5px] leading-snug text-err"></p>
+      <p data-role="notice" class="hidden border-l-2 border-err/60 py-0.5 pl-2.5 text-[12px] leading-snug text-err"></p>
 
-      <footer class="mt-auto flex items-center justify-between gap-2 pt-1">
-        <button data-action="toggle" class="btn min-w-[104px] btn-primary" aria-pressed="false">
+      <footer class="mt-auto flex items-center gap-2 pt-1">
+        <button data-action="toggle" class="btn flex-1" aria-pressed="false">
           <span data-role="toggle-icon">${icons.power(14)}</span>
-          <span data-role="toggle-label">Turn ON</span>
+          <span data-role="toggle-label">Turn on</span>
         </button>
-        <button data-action="restart" class="btn btn-ghost" title="Restart ${escapeHtml(service.name)}">
-          ${icons.restart(14)}<span class="hidden sm:inline">Restart</span>
+        <button data-action="restart" class="btn btn-ghost px-2" title="Restart ${escapeHtml(service.name)}" aria-label="Restart ${escapeHtml(service.name)}">
+          ${icons.restart(14)}
         </button>
       </footer>
-      <div data-role="overlay" class="pointer-events-none absolute inset-0 hidden items-center justify-center rounded-[16px] bg-app/50 backdrop-blur-[1px]"></div>
+      <div data-role="overlay" class="pointer-events-none absolute inset-0 hidden items-center justify-center rounded-[var(--radius-card)] bg-app/50 backdrop-blur-[1px]"></div>
     `;
 
     this.refs = {
@@ -101,10 +93,9 @@ class ServiceCard {
     this.refs.unitfile.textContent = status?.unitFileState || "—";
 
     const running = isRunning(state);
-    this.refs.toggleLabel.textContent = running ? "Turn OFF" : "Turn ON";
-    this.refs.toggleIcon.innerHTML = running ? icons.stop(13) : icons.power(14);
-    this.refs.toggle.classList.toggle("btn-primary", !running);
-    this.refs.toggle.classList.toggle("btn-danger", running);
+    this.refs.toggleLabel.textContent = running ? "Turn off" : "Turn on";
+    this.refs.toggleIcon.innerHTML = running ? icons.stop(14) : icons.power(14);
+    this.element.dataset.state = state;
     this.refs.toggle.setAttribute("aria-pressed", String(running));
     this.refs.toggle.setAttribute(
       "aria-label",
@@ -166,27 +157,24 @@ export function Dashboard() {
   element.innerHTML = `
     <section class="card flex flex-wrap items-center justify-between gap-4 px-5 py-4">
       <div class="flex items-center gap-4">
-        <span data-role="overall-dot" class="grid h-11 w-11 place-items-center rounded-2xl border border-line bg-panel-soft text-muted">
+        <span data-role="overall-dot" class="grid h-11 w-11 place-items-center rounded-[var(--radius-inner)] border border-line bg-panel-soft text-muted">
           ${icons.shield(20)}
         </span>
         <div>
-          <div class="flex items-center gap-2">
-            <h2 data-role="overall" class="text-[15px] font-semibold text-ink">Checking services…</h2>
-            <span data-role="overall-badge" class="badge state-inactive"><span class="dot"></span><span data-role="overall-count">—</span></span>
-          </div>
+          <h2 data-role="overall" class="text-[15px] font-medium text-ink">Checking services…</h2>
           <p class="mt-0.5 text-[12px] text-muted">
             <span data-role="updated">never</span>
-            <span class="text-line-strong"> · </span>
+            <span class="text-muted"> · </span>
             <span data-role="autorefresh">auto refresh</span>
           </p>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <button data-batch="start" class="btn btn-primary">${icons.play(12)}<span>Start All</span></button>
-        <button data-batch="stop" class="btn">${icons.stop(12)}<span>Stop All</span></button>
-        <button data-batch="restart" class="btn">${icons.restart(13)}<span>Restart All</span></button>
-        <button data-role="refresh" class="btn btn-ghost" title="Refresh now">${icons.refresh(14)}</button>
+        <button data-batch="start" class="btn btn-primary">${icons.play(14)}<span>Start all</span></button>
+        <button data-batch="stop" class="btn">${icons.stop(14)}<span>Stop all</span></button>
+        <button data-batch="restart" class="btn">${icons.restart(14)}<span>Restart all</span></button>
+        <button data-role="refresh" class="btn btn-ghost px-2" title="Refresh now" aria-label="Refresh now">${icons.refresh(14)}</button>
       </div>
     </section>
 
@@ -194,25 +182,58 @@ export function Dashboard() {
 
     <section data-role="batch-progress" class="hidden card-quiet px-4 py-3"></section>
 
-    <section data-role="cards" class="grid gap-4 min-[920px]:grid-cols-2 min-[1240px]:grid-cols-3"></section>
+    <section class="card px-4 py-3">
+      <div class="flex items-center justify-between gap-3">
+        <h2 class="section-title">Resources</h2>
+        <span data-role="host" class="truncate font-mono text-[11px] text-muted"></span>
+      </div>
+      <div data-role="resources" class="mt-2.5 grid gap-x-6 gap-y-3 min-[700px]:grid-cols-3">
+        ${Array.from({ length: 3 }, () => `<div class="grid gap-1.5"><span class="skeleton block" style="height:8px;width:42%"></span><span class="skeleton block" style="height:14px;width:64%"></span><span class="skeleton block" style="height:4px;width:100%"></span></div>`).join("")}
+      </div>
+    </section>
 
-    <p class="px-1 pb-1 text-[11.5px] leading-relaxed text-muted">
+    <section data-role="cards" class="grid items-start gap-4 min-[920px]:grid-cols-2 min-[1240px]:grid-cols-3"></section>
+
+    <div class="grid gap-4 min-[1080px]:grid-cols-[1.15fr_1fr]">
+      <section class="card flex flex-col px-4 py-3">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="section-title">Websites</h2>
+          <button data-role="websites-more" class="btn btn-sm btn-ghost text-muted">${icons.external(14)} Open</button>
+        </div>
+        <div data-role="websites" class="mt-2">${skeletonRows(3)}</div>
+      </section>
+
+      <section class="card flex flex-col px-4 py-3">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="section-title">Recent activity</h2>
+          <span data-role="activity-count" class="badge">—</span>
+        </div>
+        <div data-role="activity" class="mt-2">${skeletonRows(3, { leading: false })}</div>
+      </section>
+    </div>
+
+    <p class="max-w-[70ch] px-1 pb-1 text-[12px] leading-relaxed text-muted">
       Service actions are sent to systemd over the system bus and authorized by Polkit.
-      Servora never runs as root and never stores a password.
+      Servora never runs as root and never stores a password. Resource figures are read
+      from <code class="font-mono">/proc</code> as your user.
     </p>
   `;
 
   const refs = {
     overall: element.querySelector('[data-role="overall"]'),
     overallDot: element.querySelector('[data-role="overall-dot"]'),
-    overallBadge: element.querySelector('[data-role="overall-badge"]'),
-    overallCount: element.querySelector('[data-role="overall-count"]'),
     updated: element.querySelector('[data-role="updated"]'),
     autorefresh: element.querySelector('[data-role="autorefresh"]'),
     refresh: element.querySelector('[data-role="refresh"]'),
     degraded: element.querySelector('[data-role="degraded"]'),
     progress: element.querySelector('[data-role="batch-progress"]'),
     cards: element.querySelector('[data-role="cards"]'),
+    resources: element.querySelector('[data-role="resources"]'),
+    host: element.querySelector('[data-role="host"]'),
+    websites: element.querySelector('[data-role="websites"]'),
+    websitesMore: element.querySelector('[data-role="websites-more"]'),
+    activity: element.querySelector('[data-role="activity"]'),
+    activityCount: element.querySelector('[data-role="activity-count"]'),
   };
 
   const cards = new Map();
@@ -238,6 +259,163 @@ export function Dashboard() {
   let lastObserved = null;
   let pollTimer = null;
   const progressState = new Map();
+
+  // ------------------------------------------------------- host + site cards
+
+  /** KiB as GiB with one decimal, the unit `free -h` would show. */
+  function gib(kilobytes) {
+    if (!kilobytes) return "0";
+    return (kilobytes / 1024 / 1024).toFixed(1);
+  }
+
+  function uptimeLabel(seconds) {
+    if (!seconds) return "—";
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m`;
+    return `${seconds}s`;
+  }
+
+  /** KiB as MiB without decimals: a process footprint is read in MiB. */
+  function mib(kilobytes) {
+    return String(Math.round(kilobytes / 1024));
+  }
+
+  /** How much of the machine one process takes, e.g. `1.1% of 15.6 GiB`. */
+  function shareOf(part, total) {
+    if (!part || !total) return "—";
+    const percent = (part / total) * 100;
+    const shown = percent >= 10 ? percent.toFixed(0) : percent.toFixed(1);
+    return `${shown}% of ${gib(total)} GiB`;
+  }
+
+  function usageTone(percent) {
+    return percent >= 90 ? "danger" : "ok";
+  }
+
+  function resourceBlock({ label, value, hint, percent, title }) {
+    const meter =
+      percent === undefined
+        ? ""
+        : `<span class="meter"><span class="meter-fill" data-tone="${usageTone(percent)}" style="width:${Math.min(100, Math.max(2, Math.round(percent)))}%"></span></span>`;
+    return `
+      <div class="grid gap-1.5" title="${escapeHtml(title ?? hint)}">
+        <span class="stat-label">${escapeHtml(label)}</span>
+        <span class="stat-value">${escapeHtml(value)}</span>
+        ${meter}
+        <span class="stat-hint truncate">${escapeHtml(hint)}</span>
+      </div>`;
+  }
+
+  async function loadResources() {
+    try {
+      const host = await api.getSystemResources();
+      refs.host.textContent = [host.fedoraRelease, host.kernel ? `kernel ${host.kernel}` : null]
+        .filter(Boolean)
+        .join(" · ");
+      refs.resources.innerHTML = [
+        resourceBlock({
+          label: "CPU load",
+          value: Number(host.load1 ?? 0).toFixed(2),
+          hint: `${host.cpuCount} cores · 5m ${Number(host.load5 ?? 0).toFixed(2)} · 15m ${Number(host.load15 ?? 0).toFixed(2)}`,
+          percent: host.loadPercent,
+        }),
+        resourceBlock({
+          label: "Servora memory",
+          value: host.selfMemoryKb ? `${mib(host.selfMemoryKb)} MiB` : "—",
+          hint: shareOf(host.selfMemoryKb, host.memoryTotalKb),
+          percent: host.memoryTotalKb
+            ? (host.selfMemoryKb / host.memoryTotalKb) * 100
+            : undefined,
+        }),
+        resourceBlock({
+          label: "Servora uptime",
+          value: uptimeLabel(host.selfUptimeSeconds),
+          hint: "since Servora started",
+        }),
+      ].join("");
+    } catch (error) {
+      refs.host.textContent = "unavailable";
+      refs.resources.innerHTML = `<p class="text-[12px] leading-relaxed text-muted">Resources could not be read: ${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  async function loadWebsites() {
+    try {
+      const sites = await api.getWebsites();
+      const total = sites.length;
+      const live = sites.filter((site) => site.state === "live").length;
+      const issues = total - live;
+      refs.websites.innerHTML = `
+        <div class="flex items-baseline gap-8">
+          <div>
+            <span class="stat-label">Total</span>
+            <span class="stat-value">${total}</span>
+          </div>
+          <div>
+            <span class="stat-label">Live</span>
+            <span class="stat-value">${live}</span>
+          </div>
+          <div>
+            <span class="stat-label">Issues</span>
+            <span class="stat-value ${issues ? "text-warn" : ""}">${issues}</span>
+          </div>
+        </div>
+        ${
+          issues
+            ? `<ul class="mt-2 grid gap-1 text-[12px]">
+                ${sites
+                  .filter((site) => site.state !== "live")
+                  .slice(0, 3)
+                  .map(
+                    (site) =>
+                      `<li class="flex items-center gap-2">
+                        <span class="text-warn">${icons.alert(14)}</span>
+                        <span class="min-w-0 flex-1 truncate text-ink-soft">${escapeHtml(site.name)}</span>
+                        <span class="shrink-0 text-[11px] text-muted">${escapeHtml(site.state)}</span>
+                      </li>`,
+                  )
+                  .join("")}
+              </ul>`
+            : `<p class="mt-2 text-[12px] text-muted">${total ? "Every website is served correctly." : "No websites yet. Create one from the Websites page."}</p>`
+        }`;
+    } catch (error) {
+      refs.websites.innerHTML = `<p class="text-[12px] text-muted">Website statistics are unavailable: ${escapeHtml(error.message)}</p>`;
+    }
+  }
+
+  async function loadActivity() {
+    try {
+      const history = await api.getWebsiteHistory();
+      const entries = [...history].sort((a, b) => (b.atMs ?? 0) - (a.atMs ?? 0)).slice(0, 5);
+      refs.activityCount.textContent = `${history.length}`;
+      refs.activityCount.className = `badge ${history.length ? "" : "state-inactive"}`;
+      if (entries.length === 0) {
+        refs.activity.innerHTML = `<p class="text-[12px] text-muted">Nothing recorded yet. Creating, editing or removing a website is logged here.</p>`;
+        return;
+      }
+      refs.activity.innerHTML = `<ul class="grid gap-1.5 text-[12px]">
+        ${entries
+          .map(
+            (entry) => `<li class="flex items-center gap-2">
+              <span class="${entry.success ? "text-ok" : "text-err"}">${entry.success ? icons.check(14) : icons.alert(14)}</span>
+              <span class="min-w-0 flex-1 truncate">
+                <span class="font-medium text-ink-soft">${escapeHtml(entry.operation)}</span>
+                <span class="text-muted"> ${escapeHtml(entry.website ?? entry.summary ?? "")}</span>
+              </span>
+              <span class="shrink-0 text-[11px] text-muted">${relativeTime(entry.atMs)}</span>
+            </li>`,
+          )
+          .join("")}
+      </ul>`;
+    } catch (error) {
+      refs.activityCount.textContent = "—";
+      refs.activity.innerHTML = `<p class="text-[12px] text-muted">Activity is unavailable: ${escapeHtml(error.message)}</p>`;
+    }
+  }
 
   function setUpdatedAt(epochMs) {
     lastObserved = epochMs;
@@ -269,9 +447,7 @@ export function Dashboard() {
       : running === 0
         ? "All services stopped"
         : `${running} of ${total} services running`;
-    refs.overallCount.textContent = `${running}/${total}`;
-    refs.overallBadge.className = `badge ${allRunning ? "state-active" : running > 0 ? "state-pending" : "state-inactive"}`;
-    refs.overallDot.className = `grid h-11 w-11 place-items-center rounded-2xl border bg-panel-soft ${allRunning ? "border-ok/40 text-ok" : running > 0 ? "border-warn/40 text-warn" : "border-line text-muted"}`;
+    refs.overallDot.className = `grid h-11 w-11 place-items-center rounded-[var(--radius-inner)] border bg-panel-soft ${allRunning ? "border-ok/40 text-ok" : running > 0 ? "border-warn/40 text-warn" : "border-line text-muted"}`;
     setUpdatedAt(response?.observedAtMs ?? Date.now());
   }
 
@@ -284,7 +460,7 @@ export function Dashboard() {
     refs.degraded.className = "card border-err/40 px-4 py-3";
     refs.degraded.replaceChildren(
       placeholder({
-        icon: "⚠",
+        icon: icons.alert(20),
         tone: "error",
         title: "systemd is not reachable",
         message: error.message + (error.hint ? ` — ${error.hint}` : ""),
@@ -330,6 +506,7 @@ export function Dashboard() {
     pollTimer = window.setInterval(() => {
       if (document.hidden) return;
       refreshStatus({ silent: true });
+      loadResources();
     }, settings.refreshIntervalMs);
   }
 
@@ -408,12 +585,18 @@ export function Dashboard() {
           : "state-failed";
       return `<span class="badge ${tone}"><span class="dot"></span>${id}</span>`;
     }).join(" ");
+    const percent = total > 0 ? Math.round((Number(completed) / Number(total)) * 100) : 0;
     refs.progress.innerHTML = `
-      <div class="flex items-center justify-between gap-3 text-[12px]">
-        <span class="flex items-center gap-2 font-medium text-ink-soft">
-          ${inlineSpinner(13)} ${escapeHtml(operation)} all — ${completed}/${total}
-        </span>
-        <span class="flex flex-wrap items-center gap-1.5">${dots}</span>
+      <div class="grid gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <span class="flex items-center gap-2 font-medium text-ink-soft">
+            ${inlineSpinner(13)} ${escapeHtml(operation)} all — ${completed}/${total}
+          </span>
+          <span class="flex flex-wrap items-center gap-1.5">${dots}</span>
+        </div>
+        <div class="progress-track h-1.5" role="progressbar" aria-label="${escapeHtml(operation)} all services" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${completed}">
+          <div class="progress-bar" style="width:${percent}%"></div>
+        </div>
       </div>
     `;
   }
@@ -424,7 +607,13 @@ export function Dashboard() {
     progressState.clear();
     cards.forEach((card) => card.setBusy(true));
     refs.progress.className = "card-quiet px-4 py-3";
-    refs.progress.innerHTML = `<div class="flex items-center gap-2 text-[12px] text-ink-soft">${inlineSpinner(13)} ${escapeHtml(operation)} all — starting…</div>`;
+    refs.progress.innerHTML = `
+      <div class="grid gap-2">
+        <div class="flex items-center gap-2 text-[12px] text-ink-soft">${inlineSpinner(13)} ${escapeHtml(operation)} all — starting…</div>
+        <div class="progress-track h-1.5" role="progressbar" aria-label="${escapeHtml(operation)} all services" aria-valuemin="0" aria-valuemax="${CARD_ORDER.length}" aria-valuenow="0">
+          <div class="progress-bar" style="width:0%"></div>
+        </div>
+      </div>`;
 
     try {
       const result =
@@ -469,6 +658,12 @@ export function Dashboard() {
 
   refs.refresh.addEventListener("click", () => {
     refreshStatus();
+    loadResources();
+    loadWebsites();
+    loadActivity();
+  });
+  refs.websitesMore.addEventListener("click", () => {
+    location.hash = "websites";
   });
   element.querySelectorAll("[data-batch]").forEach((button) => {
     button.addEventListener("click", () => runBatch(button.dataset.batch));
@@ -478,9 +673,35 @@ export function Dashboard() {
 
   return {
     element,
+    /** Re-read everything the dashboard shows. */
+    refresh() {
+      refreshStatus();
+      loadResources();
+      loadWebsites();
+      loadActivity();
+    },
+    /** Palette entries for this page's own controls. */
+    commands() {
+      return [
+        { label: "Start all services", group: "Services", icon: icons.play, run: () => runBatch("start") },
+        { label: "Restart all services", group: "Services", icon: icons.restart, run: () => runBatch("restart") },
+        { label: "Stop all services", group: "Services", icon: icons.stop, run: () => runBatch("stop") },
+        {
+          label: "Open the Diagnostics page",
+          group: "Services",
+          icon: icons.stethoscope,
+          run: () => {
+            location.hash = "diagnostics";
+          },
+        },
+      ];
+    },
     mount() {
       startAutoRefresh();
       refreshStatus();
+      loadResources();
+      loadWebsites();
+      loadActivity();
       unsubscribers.push(subscribe(() => startAutoRefresh()));
       unsubscribers.push(onBatchProgress(renderProgress));
       unsubscribers.push(onTrayRefresh(() => refreshStatus({ silent: true })));

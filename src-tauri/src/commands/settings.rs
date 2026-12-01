@@ -2,10 +2,10 @@
 
 use tauri::State;
 
-use crate::error::ErrorPayload;
+use crate::error::{codes, ErrorPayload};
 use crate::models::settings::{
-    AppInfo, AppSettings, MAX_LOG_LINES, MAX_REFRESH_INTERVAL_MS, MIN_LOG_LINES,
-    MIN_REFRESH_INTERVAL_MS,
+    AppInfo, AppSettings, MAX_FONT_SCALE_PERCENT, MAX_LOG_LINES, MAX_REFRESH_INTERVAL_MS,
+    MIN_FONT_SCALE_PERCENT, MIN_LOG_LINES, MIN_REFRESH_INTERVAL_MS,
 };
 use crate::services::authorization::{self, AuthorizationInfo};
 use crate::services::config;
@@ -36,6 +36,27 @@ pub fn save_app_settings(
         .map_err(|error| error.to_payload())
 }
 
+/// Zoom the webview so the whole interface follows the text-size setting.
+///
+/// Applied at startup and whenever the setting changes; the scale is clamped
+/// again here so a stale or hand-edited config can never make the window
+/// unreadable.
+#[tauri::command]
+pub fn apply_font_scale(
+    scale_percent: u16,
+    window: tauri::WebviewWindow,
+) -> Result<(), ErrorPayload> {
+    let percent = scale_percent.clamp(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT);
+    window
+        .set_zoom(f64::from(percent) / 100.0)
+        .map_err(|error| {
+            ErrorPayload::new(
+                codes::INTERNAL_ERROR,
+                format!("the text scale could not be applied: {error}"),
+            )
+        })
+}
+
 #[tauri::command]
 pub fn get_app_info() -> AppInfo {
     AppInfo::current()
@@ -54,6 +75,20 @@ pub fn get_settings_limits() -> SettingsLimits {
         min_log_lines: MIN_LOG_LINES,
         max_log_lines: MAX_LOG_LINES,
     }
+}
+
+/// Version and plan-format capability of the installed privileged helper.
+#[tauri::command]
+pub fn get_helper_status() -> crate::services::helper::HelperStatus {
+    crate::services::helper::status()
+}
+
+/// Install the helper that ships with this build over the installed one.
+#[tauri::command]
+pub async fn update_helper() -> Result<crate::services::helper::HelperStatus, ErrorPayload> {
+    crate::services::helper::update()
+        .await
+        .map_err(|error| error.to_payload())
 }
 
 /// Reload the configuration from disk (used after editing the file manually).

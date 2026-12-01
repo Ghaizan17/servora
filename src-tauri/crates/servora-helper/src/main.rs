@@ -30,6 +30,15 @@ use servora_core::storage::Paths;
 /// Hard upper bound on the number of steps a single plan may carry.
 const MAX_STEPS: usize = 256;
 
+/// Version of the plan format this helper understands.
+///
+/// 1 — the original file/ACL/SELinux steps.
+/// 2 — adds `InstallPackages` (PHP packages only).
+/// 3 — the package allowlist grew to the PHP extension packages
+///     (`php85-php-mbstring`, …), so number gaps now matter.
+/// 4 — adds `RemovePackages` (`dnf remove`, same allowlist).
+pub const PLAN_API_VERSION: u32 = 4;
+
 /// Locations the helper is willing to touch. These are compiled in on purpose:
 /// they must not depend on the caller's environment.
 const CONF_DIR: &str = "/etc/httpd/conf.d";
@@ -90,8 +99,60 @@ fn validate_paths(plan: &Plan) -> Result<(), String> {
                 return Err(format!("step `{}` targets a path with `..`", step.id));
             }
         }
+        match &step.action {
+            servora_core::plan::StepAction::InstallPackages {
+                packages,
+                enable_repos,
+                ..
+            } => {
+                for repo in enable_repos {
+                    if !servora_core::php::is_allowed_repo(repo) {
+                        return Err(format!(
+                            "step `{}` enables repository `{repo}`, which Servora does not manage",
+                            step.id
+                        ));
+                    }
+                }
+                for package in packages {
+                    if !servora_core::php::is_allowed_package(package) {
+                        return Err(format!(
+                            "step `{}` installs `{package}`, which is not a PHP package Servora may manage",
+                            step.id
+                        ));
+                    }
+                }
+            }
+            // Removal uses the same allowlist: Servora can only take away what
+            // it could have installed.
+            servora_core::plan::StepAction::RemovePackages { packages, .. } => {
+                for package in packages {
+                    if !servora_core::php::is_allowed_package(package) {
+                        return Err(format!(
+                            "step `{}` removes `{package}`, which is not a PHP package Servora may manage",
+                            step.id
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
+}
+
+/// Prefix of the progress lines written to stderr while a plan runs.
+///
+/// stdout carries the JSON outcome only, so progress is prefixed and read line by
+/// line by the GUI, which turns it into a progress bar.
+pub const PROGRESS_PREFIX: &str = "servora-progress:";
+
+/// Announce every step on stderr so the GUI can show how far along it is.
+fn install_progress_reporter() {
+    servora_core::plan::set_progress_reporter(Some(std::sync::Arc::new(|progress| {
+        if let Ok(line) = serde_json::to_string(&progress) {
+            eprintln!("{PROGRESS_PREFIX}{line}");
+        }
+    })));
 }
 
 fn run_plan(raw: &str) -> Result<PlanOutcome, String> {
@@ -99,7 +160,9 @@ fn run_plan(raw: &str) -> Result<PlanOutcome, String> {
         serde_json::from_str(raw).map_err(|err| format!("invalid plan JSON: {err}"))?;
     validate_paths(&plan)?;
     let paths = production_paths();
+    install_progress_reporter();
     let outcome = execute(&plan, &LocalSystem, Some(&paths));
+    servora_core::plan::set_progress_reporter(None);
     Ok(outcome)
 }
 
@@ -109,7 +172,12 @@ fn main() -> ExitCode {
 
     match command {
         "--version" | "-v" => {
-            println!("servora-helper {}", env!("CARGO_PKG_VERSION"));
+            // `plan-api` lets the GUI spot a helper that predates a plan step.
+            println!(
+                "servora-helper {} plan-api={}",
+                env!("CARGO_PKG_VERSION"),
+                PLAN_API_VERSION
+            );
             ExitCode::SUCCESS
         }
         "--apply-plan" | "apply-plan" => {
@@ -184,6 +252,61 @@ mod tests {
                 label: "vhost".into(),
             },
         ))
+    }
+
+    fn install_plan(packages: &[&str]) -> Plan {
+        Plan::new("install-php", None).push(Step::new(
+            "install-packages",
+            "install PHP",
+            StepAction::InstallPackages {
+                packages: packages.iter().map(|name| name.to_string()).collect(),
+                enable_repos: Vec::new(),
+                label: "PHP".into(),
+            },
+        ))
+    }
+
+    #[test]
+    fn accepts_only_php_packages() {
+        assert!(validate_paths(&install_plan(&["php", "php-fpm"])).is_ok());
+        assert!(validate_paths(&install_plan(&[
+            "https://rpms.remirepo.net/fedora/remi-release-45.rpm",
+            "dnf-plugins-core",
+            "php82-php-fpm",
+            "php82-php-cli",
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_any_other_package() {
+        for package in ["httpd", "mariadb-server", "docker-ce", "php82-php-common"] {
+            let error = validate_paths(&install_plan(&[package]))
+                .expect_err("only PHP packages may be installed");
+            assert!(error.contains(package), "{error}");
+        }
+    }
+
+    fn removal_plan(packages: &[&str]) -> Plan {
+        Plan::new("remove-php", None).push(Step::new(
+            "remove-packages",
+            "remove PHP",
+            StepAction::RemovePackages {
+                packages: packages.iter().map(|name| name.to_string()).collect(),
+                label: "PHP".into(),
+            },
+        ))
+    }
+
+    #[test]
+    fn removals_use_the_same_allowlist_as_installs() {
+        assert!(validate_paths(&removal_plan(&["php82-php-fpm", "php82-php-cli"])).is_ok());
+        assert!(validate_paths(&removal_plan(&["php85-php-mbstring"])).is_ok());
+        for package in ["httpd", "glibc", "php82-php-common"] {
+            let error = validate_paths(&removal_plan(&[package]))
+                .expect_err("only PHP packages may be removed");
+            assert!(error.contains(package), "{error}");
+        }
     }
 
     #[test]

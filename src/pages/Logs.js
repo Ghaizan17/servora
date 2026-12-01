@@ -16,7 +16,7 @@ const SERVICES = [
 ];
 
 const LEVELS = [
-  { id: "all", label: "All" },
+  { id: "all", label: "All levels" },
   { id: "errors", label: "Errors" },
   { id: "warnings", label: "Warnings" },
 ];
@@ -35,31 +35,31 @@ export function Logs() {
               `<button data-service="${service.id}" role="tab" aria-pressed="${service.id === "httpd"}">${service.label}</button>`,
           ).join("")}
         </div>
-        <div class="segmented" aria-label="Log level">
-          ${LEVELS.map(
-            (level) =>
-              `<button data-level="${level.id}" aria-pressed="${level.id === "all"}">${level.label}</button>`,
-          ).join("")}
-        </div>
+        <div data-role="level"></div>
         <div class="flex items-center gap-2 text-[12px] text-muted">
           <span id="log-limit-label">Lines</span>
           <div data-role="limit" class="w-[76px]"></div>
         </div>
       </div>
 
-      <div class="flex items-center gap-2">
-        <button data-role="autorefresh" class="btn" aria-pressed="false">${icons.refresh(13)}<span>Auto</span></button>
-        <button data-role="refresh" class="btn">${icons.refresh(13)}<span>Refresh</span></button>
-        <button data-role="copy" class="btn btn-ghost" title="Copy visible logs">${icons.copy(13)}</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative min-w-[180px] flex-1">
+          <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted">${icons.search(15)}</span>
+          <input data-role="search" class="field w-full pl-9" type="search" placeholder="Filter lines" spellcheck="false" autocomplete="off" aria-label="Filter log lines" />
+        </div>
+        <button data-role="autorefresh" class="btn" aria-pressed="false" title="Keep re-reading the journal every 5 seconds">${icons.play(14)}<span>Live</span></button>
+        <button data-role="refresh" class="btn">${icons.refresh(14)}<span>Refresh</span></button>
+        <button data-role="download" class="btn btn-ghost px-2" title="Download the loaded lines as a .log file" aria-label="Download the loaded lines">${icons.download(14)}</button>
+        <button data-role="copy" class="btn btn-ghost px-2" title="Copy visible logs" aria-label="Copy visible logs">${icons.copy(14)}</button>
       </div>
     </section>
 
     <section class="card flex min-h-0 flex-1 flex-col overflow-hidden">
       <header class="flex items-center justify-between gap-3 border-b border-line px-4 py-2 text-[11.5px] text-muted">
         <span data-role="summary">No logs loaded yet</span>
-        <span data-role="updated">—</span>
+        <span data-role="updated" aria-live="polite">—</span>
       </header>
-      <div data-role="body" class="scroll-area flex min-h-0 flex-1 flex-col justify-center"></div>
+      <div data-role="body" class="scroll-area flex min-h-0 flex-1 flex-col"></div>
     </section>
   `;
 
@@ -71,6 +71,8 @@ export function Logs() {
     refresh: element.querySelector('[data-role="refresh"]'),
     copy: element.querySelector('[data-role="copy"]'),
     autorefresh: element.querySelector('[data-role="autorefresh"]'),
+    search: element.querySelector('[data-role="search"]'),
+    download: element.querySelector('[data-role="download"]'),
   };
 
   const state = {
@@ -80,7 +82,10 @@ export function Logs() {
       ? getSettings().logLineLimit
       : 300,
     autoRefresh: false,
+    query: "",
     loading: false,
+    // A background (auto) refresh must not flash the header indicator.
+    quiet: false,
     error: null,
     data: null,
   };
@@ -96,42 +101,95 @@ export function Logs() {
   });
   refs.limit.append(limitSelect.element);
 
+  const levelSelect = select({
+    options: LEVELS.map((level) => ({ value: level.id, label: level.label })),
+    value: state.level,
+    ariaLabel: "Log level",
+    onChange: (value) => {
+      state.level = value || "all";
+      load();
+    },
+  });
+  element.querySelector('[data-role="level"]').append(levelSelect.element);
+
   render();
+
+  /** Loaded entries that match the filter box, in journal order. */
+  function visibleEntries() {
+    const entries = state.data?.entries ?? [];
+    const needle = state.query.trim().toLowerCase();
+    if (!needle) return entries;
+    return entries.filter((entry) =>
+      `${entry.ident ?? ""} ${entry.message}`.toLowerCase().includes(needle),
+    );
+  }
 
   function summaryText() {
     if (state.error) return "Could not read the journal";
     if (!state.data) return "No logs loaded yet";
     const { count, requestedLines, truncated } = state.data;
-    const base = `${count} line${count === 1 ? "" : "s"} (limit ${requestedLines})`;
+    const shown = visibleEntries().length;
+    const base =
+      state.query.trim() && shown !== count
+        ? `${shown} of ${count} lines (limit ${requestedLines})`
+        : `${count} line${count === 1 ? "" : "s"} (limit ${requestedLines})`;
     return truncated ? `${base} · output truncated` : base;
   }
 
   function highlight(message) {
     const escaped = escapeHtml(message);
-    return escaped.replace(
-      /\b(error|failed|failure|fatal|critical|warning|refused|denied)\b/gi,
+    const withLevels = escaped.replace(
+      /\b(error|failed|failure|fatal|critical|warning|warn|refused|denied|exception)\b/gi,
       (match) => `<span class="text-err font-medium">${match}</span>`,
+    );
+    const needle = state.query.trim();
+    if (!needle) return withLevels;
+    // Highlight the filter term inside the already-escaped markup.
+    const pattern = new RegExp(`(${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi");
+    return withLevels.replace(
+      pattern,
+      '<mark class="rounded bg-accent/25 px-0.5 text-ink">$1</mark>',
     );
   }
 
   function render() {
     refs.summary.textContent = summaryText();
-    refs.updated.textContent = state.data?.retrievedAtMs
-      ? `fetched ${relativeTime(state.data.retrievedAtMs)}`
-      : "—";
+    // Once logs are on screen the body is not replaced while refreshing, so the
+    // header carries the indicator instead of the list flashing away.
+    if (state.loading && state.data && !state.quiet) {
+      refs.updated.innerHTML = `<span class="inline-flex items-center gap-1.5">${inlineSpinner(11)} refreshing…</span>`;
+    } else {
+      refs.updated.textContent = state.data?.retrievedAtMs
+        ? `fetched ${relativeTime(state.data.retrievedAtMs)}`
+        : "—";
+    }
     refs.autorefresh.setAttribute("aria-pressed", String(state.autoRefresh));
     refs.autorefresh.classList.toggle("btn-primary", state.autoRefresh);
     refs.refresh.disabled = state.loading;
 
+    const entries = visibleEntries();
+    // Empty, error and loading states are centred; a real list starts at the top
+    // edge the way a log view should.
+    refs.body.classList.toggle("justify-center", entries.length === 0);
+
+    // The copy button is icon-only, so the label carries what it will copy.
+    const copyLabel = entries.length
+      ? `Copy ${entries.length} line${entries.length === 1 ? "" : "s"} to the clipboard`
+      : "Nothing to copy yet";
+    refs.copy.title = copyLabel;
+    refs.copy.setAttribute("aria-label", copyLabel);
+
     if (state.loading && !state.data) {
-      refs.body.innerHTML = `<div class="flex items-center gap-2 px-4 py-6 text-[12px] text-muted">${inlineSpinner(13)} reading journal…</div>`;
+      // The body is a column flex box with `justify-center`, so the row needs
+      // `flex-1` + `justify-center` of its own to sit in the middle on both axes.
+      refs.body.innerHTML = `<div class="flex flex-1 items-center justify-center gap-2 px-4 py-10 text-[12px] text-muted">${inlineSpinner(13)} reading journal…</div>`;
       return;
     }
 
     if (state.error) {
       refs.body.replaceChildren(
         placeholder({
-          icon: "⚠",
+          icon: icons.alert(20),
           tone: "error",
           title: "The journal could not be read",
           message:
@@ -142,7 +200,6 @@ export function Logs() {
       return;
     }
 
-    const entries = state.data?.entries ?? [];
     if (entries.length === 0) {
       refs.body.replaceChildren(
         placeholder({
@@ -162,19 +219,25 @@ export function Logs() {
           ? escapeHtml(entry.timestamp.replace("T", " ").slice(0, 19))
           : "—";
         return `<div class="log-line">
-          <span class="text-muted whitespace-nowrap">${time}</span>
-          <span class="text-accent/80 whitespace-nowrap">${escapeHtml(entry.ident ?? "")}</span>
+          <span class="whitespace-nowrap text-muted">${time}</span>
+          <span class="whitespace-nowrap text-ink-soft">${escapeHtml(entry.ident ?? "")}</span>
           <span class="break-words text-ink-soft">${highlight(entry.message)}</span>
         </div>`;
       })
       .join("");
+    // Reading history must not be yanked away by a live refresh: only follow
+    // the tail when the view is already there.
+    const atBottom =
+      refs.body.scrollHeight - refs.body.scrollTop - refs.body.clientHeight < 48;
+    const previousTop = refs.body.scrollTop;
     refs.body.innerHTML = rows;
-    refs.body.scrollTop = refs.body.scrollHeight;
+    refs.body.scrollTop = atBottom ? refs.body.scrollHeight : previousTop;
   }
 
   async function load({ silent = false } = {}) {
     if (state.loading) return;
     state.loading = true;
+    state.quiet = silent;
     state.error = null;
     render();
     try {
@@ -205,20 +268,14 @@ export function Logs() {
     });
   });
 
-  element.querySelectorAll("[data-level]").forEach((button) => {
-    button.addEventListener("click", () => {
-      state.level = button.dataset.level;
-      element.querySelectorAll("[data-level]").forEach((other) => {
-        other.setAttribute(
-          "aria-pressed",
-          String(other.dataset.level === state.level),
-        );
-      });
-      load();
-    });
+  refs.refresh.addEventListener("click", () => load());
+
+  refs.search.addEventListener("input", () => {
+    state.query = refs.search.value;
+    render();
   });
 
-  refs.refresh.addEventListener("click", () => load());
+  refs.download.addEventListener("click", () => download());
 
   refs.autorefresh.addEventListener("click", () => {
     state.autoRefresh = !state.autoRefresh;
@@ -261,6 +318,37 @@ export function Logs() {
     }
   });
 
+  /** Save the loaded (filtered) lines as a plain .log file. */
+  function download() {
+    const entries = visibleEntries();
+    if (entries.length === 0) {
+      toast({ tone: "info", title: "Nothing to download", message: "No log lines are loaded." });
+      return;
+    }
+    const text = entries
+      .map(
+        (entry) =>
+          `${entry.timestamp ?? ""} ${entry.ident ? `[${entry.ident}] ` : ""}${entry.message}`,
+      )
+      .join("\n");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const blob = new Blob([`${text}\n`], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `servora-${state.service}-${stamp}.log`;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    toast({
+      tone: "success",
+      title: "Log file downloaded",
+      message: `${entries.length} lines from ${state.service}`,
+      timeout: 3000,
+    });
+  }
+
   let timer = null;
   function startTimer() {
     if (timer) window.clearInterval(timer);
@@ -273,6 +361,27 @@ export function Logs() {
 
   return {
     element,
+    refresh: () => load(),
+    commands: () => [
+      {
+        label: "Focus the log filter",
+        group: "Logs",
+        icon: icons.search,
+        run: () => refs.search.focus(),
+      },
+      {
+        label: state.autoRefresh ? "Pause live logs" : "Start live logs",
+        group: "Logs",
+        icon: state.autoRefresh ? icons.stop : icons.play,
+        run: () => {
+          state.autoRefresh = !state.autoRefresh;
+          startTimer();
+          render();
+        },
+      },
+      { label: "Reload the journal", group: "Logs", icon: icons.refresh, run: () => load() },
+      { label: "Download the loaded lines", group: "Logs", icon: icons.download, run: download },
+    ],
     mount() {
       load();
     },

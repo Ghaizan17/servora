@@ -5,11 +5,13 @@
 //! * website records and their validation ([`website`]),
 //! * project type and document root detection ([`project`]),
 //! * domain validation and `/etc/hosts` management ([`domain`], [`hosts`]),
+//! * the one `.env` key Servora may rewrite ([`envfile`]),
 //! * Apache VirtualHost generation and parsing ([`virtualhost`]),
 //! * ACL and SELinux planning ([`permissions`], [`selinux`]),
 //! * transactional plans with rollback ([`plan`], [`operations`]),
 //! * migration of existing siteForge/legacy sites ([`migration`]),
-//! * environment diagnostics ([`diagnostics`]).
+//! * environment diagnostics ([`diagnostics`]),
+//! * host resource readings for the dashboard ([`resources`]).
 //!
 //! Everything that mutates the system is expressed as a [`plan::Plan`], which is
 //! executed either by the privileged helper (`servora-helper`) or, in tests,
@@ -17,14 +19,17 @@
 
 pub mod diagnostics;
 pub mod domain;
+pub mod envfile;
 pub mod errors;
 pub mod hosts;
 pub mod migration;
 pub mod operations;
 pub mod permissions;
+pub mod php;
 pub mod plan;
 pub mod project;
 pub mod recover;
+pub mod resources;
 pub mod selinux;
 pub mod storage;
 pub mod virtualhost;
@@ -111,6 +116,7 @@ mod integration_tests {
             apache_user: "apache".into(),
             home: paths.data_dir.parent().unwrap().to_path_buf(),
             php_fpm_socket: None,
+            php_version: None,
             selinux: SelinuxMode::Disabled,
             hosts_text: fs::read_to_string(&paths.hosts_file).unwrap(),
             existing_config: existing,
@@ -127,6 +133,7 @@ mod integration_tests {
             project_path: project.clone(),
             document_root: project.join("public"),
             project_type: ProjectType::Laravel,
+            php_version: None,
         }
     }
 

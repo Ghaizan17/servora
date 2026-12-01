@@ -47,6 +47,28 @@ pub enum StepAction {
     ApacheConfigTest,
     /// `systemctl reload httpd`
     ReloadHttpd,
+    /// `dnf install -y <packages>` with a strict package allowlist.
+    ///
+    /// Only PHP runtime packages (and the Remi release RPM that provides them)
+    /// may appear here; every name is validated before the plan is written, and
+    /// the helper validates it again before running dnf.
+    InstallPackages {
+        packages: Vec<String>,
+        /// Repository ids to enable for this transaction (`remi-modular`, …).
+        #[serde(default)]
+        enable_repos: Vec<String>,
+        /// Human readable reason shown in the UI ("PHP 8.2").
+        label: String,
+    },
+    /// Remove PHP packages (`dnf remove -y`). Same allowlist as the install
+    /// step: Servora can only ever remove PHP packages it could install.
+    #[serde(rename = "removePackages")]
+    RemovePackages {
+        packages: Vec<String>,
+        /// Human readable reason shown in the UI ("PHP 8.2").
+        #[serde(default)]
+        label: String,
+    },
 }
 
 fn default_mode() -> u32 {
@@ -227,6 +249,9 @@ impl PlanOutcome {
                     step.message.clone().unwrap_or_default()
                 )
             })
+            // A plan the helper refused never produced a step, so the reason is
+            // only in the warnings.
+            .or_else(|| self.warnings.first().cloned())
     }
 }
 
@@ -318,6 +343,70 @@ struct Snapshot {
     contents: Option<String>,
 }
 
+/// Progress of one step, reported while a plan runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepProgress {
+    pub step_id: String,
+    pub description: String,
+    /// 1-based position of the step in the plan.
+    pub index: usize,
+    pub total: usize,
+    /// `started` or `finished`.
+    pub state: String,
+    /// Only meaningful when `state` is `finished`.
+    pub succeeded: bool,
+}
+
+impl StepProgress {
+    pub fn started(step: &Step, index: usize, total: usize) -> Self {
+        Self {
+            step_id: step.id.clone(),
+            description: step.description.clone(),
+            index,
+            total,
+            state: "started".into(),
+            succeeded: false,
+        }
+    }
+
+    pub fn finished(step: &Step, index: usize, total: usize, succeeded: bool) -> Self {
+        Self {
+            step_id: step.id.clone(),
+            description: step.description.clone(),
+            index,
+            total,
+            state: "finished".into(),
+            succeeded,
+        }
+    }
+}
+
+/// Receiver for [`StepProgress`], installed by whoever runs the plan.
+pub type ProgressReporter = std::sync::Arc<dyn Fn(StepProgress) + Send + Sync>;
+
+static REPORTER: std::sync::OnceLock<std::sync::Mutex<Option<ProgressReporter>>> =
+    std::sync::OnceLock::new();
+
+fn reporter_slot() -> &'static std::sync::Mutex<Option<ProgressReporter>> {
+    REPORTER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Install (or clear, with `None`) the global progress reporter.
+pub fn set_progress_reporter(reporter: Option<ProgressReporter>) {
+    if let Ok(mut slot) = reporter_slot().lock() {
+        *slot = reporter;
+    }
+}
+
+fn report_progress(factory: impl FnOnce(&ProgressReporter)) {
+    if let Ok(slot) = reporter_slot().lock() {
+        if let Some(reporter) = slot.as_ref() {
+            factory(reporter);
+        }
+    }
+}
+
 /// Execute `plan`, rolling the file changes back if any step fails.
 pub fn execute(plan: &Plan, ops: &dyn SystemOps, backups: Option<&Paths>) -> PlanOutcome {
     let mut results = Vec::new();
@@ -325,7 +414,9 @@ pub fn execute(plan: &Plan, ops: &dyn SystemOps, backups: Option<&Paths>) -> Pla
     let mut warnings = Vec::new();
     let mut failed = false;
 
-    for step in &plan.steps {
+    let total = plan.steps.len();
+    for (position, step) in plan.steps.iter().enumerate() {
+        let index = position + 1;
         if failed {
             results.push(StepResult::skipped(
                 step,
@@ -334,7 +425,12 @@ pub fn execute(plan: &Plan, ops: &dyn SystemOps, backups: Option<&Paths>) -> Pla
             continue;
         }
 
+        let started = StepProgress::started(step, index, total);
+        report_progress(|reporter| reporter(started));
         let outcome = run_step(step, ops, &mut snapshots, backups, &mut warnings);
+        let succeeded = matches!(&outcome, Ok(result) if result.status != StepStatus::Failed);
+        let finished = StepProgress::finished(step, index, total, succeeded);
+        report_progress(|reporter| reporter(finished));
         match outcome {
             Ok(result) => {
                 if result.status == StepStatus::Failed {
@@ -463,6 +559,45 @@ fn run_step(
             }
             Ok(StepResult::ok(step))
         }
+        StepAction::InstallPackages {
+            packages,
+            enable_repos,
+            ..
+        } => {
+            if packages.is_empty() {
+                return Ok(StepResult::skipped(step, "nothing to install"));
+            }
+            let mut args: Vec<String> = vec!["install".into(), "-y".into()];
+            for repo in enable_repos {
+                args.push(format!("--enablerepo={repo}"));
+            }
+            args.extend(packages.iter().cloned());
+            let output = ops.run("dnf", &args)?;
+            if output.success {
+                Ok(StepResult::ok(step))
+            } else {
+                Ok(StepResult::failed(
+                    step,
+                    format!("dnf install {}: {}", packages.join(" "), output.summary()),
+                ))
+            }
+        }
+        StepAction::RemovePackages { packages, .. } => {
+            if packages.is_empty() {
+                return Ok(StepResult::skipped(step, "nothing to remove"));
+            }
+            let mut args: Vec<String> = vec!["remove".into(), "-y".into()];
+            args.extend(packages.iter().cloned());
+            let output = ops.run("dnf", &args)?;
+            if output.success {
+                Ok(StepResult::ok(step))
+            } else {
+                Ok(StepResult::failed(
+                    step,
+                    format!("dnf remove {}: {}", packages.join(" "), output.summary()),
+                ))
+            }
+        }
         StepAction::Restorecon { path } => {
             let output = ops.run(
                 "restorecon",
@@ -515,6 +650,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     /// In-memory system used by the plan tests.
     struct FakeSystem {
@@ -587,6 +723,77 @@ mod tests {
         }
     }
 
+    /// Tests share one process-wide reporter, so they run one at a time and only
+    /// look at the steps whose paths they own.
+    fn progress_lock() -> &'static Mutex<()> {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn every_step_is_announced_to_the_progress_reporter() {
+        let _guard = progress_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        set_progress_reporter(Some(Arc::new(move |progress| {
+            if !progress.step_id.contains("progress-bar-test") {
+                return;
+            }
+            sink.lock().unwrap().push(format!(
+                "{}:{}:{}/{}",
+                progress.state, progress.step_id, progress.index, progress.total
+            ));
+        })));
+
+        let plan = Plan::new("probe", None)
+            .push(write_step("/etc/servora/progress-bar-test-a.conf", "a"))
+            .push(write_step("/etc/servora/progress-bar-test-b.conf", "b"));
+        let outcome = execute(&plan, &FakeSystem::new(), None);
+        set_progress_reporter(None);
+
+        assert!(outcome.success);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "started:write:/etc/servora/progress-bar-test-a.conf:1/2",
+                "finished:write:/etc/servora/progress-bar-test-a.conf:1/2",
+                "started:write:/etc/servora/progress-bar-test-b.conf:2/2",
+                "finished:write:/etc/servora/progress-bar-test-b.conf:2/2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_step_is_reported_as_unsuccessful() {
+        let _guard = progress_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        set_progress_reporter(Some(Arc::new(move |progress| {
+            if progress.state == "finished" && progress.step_id.contains("progress-bar-bad") {
+                sink.lock()
+                    .unwrap()
+                    .push((progress.index, progress.succeeded));
+            }
+        })));
+
+        let mut system = FakeSystem::new();
+        system
+            .failing
+            .push("/etc/servora/progress-bar-bad.conf".to_string());
+        let plan =
+            Plan::new("probe", None).push(write_step("/etc/servora/progress-bar-bad.conf", "x"));
+        execute(&plan, &system, None);
+        set_progress_reporter(None);
+
+        assert_eq!(*seen.lock().unwrap(), vec![(1, false)]);
+    }
+
     fn write_step(path: &str, contents: &str) -> Step {
         Step::new(
             format!("write:{path}"),
@@ -644,6 +851,86 @@ mod tests {
         );
         assert!(system.get("/etc/hosts").is_none());
         assert!(outcome.failure_message().is_some());
+    }
+
+    #[test]
+    fn install_steps_run_dnf_with_the_validated_packages() {
+        let system = FakeSystem::new();
+        let plan = Plan::new("install-php", None).push(Step::new(
+            "install-packages",
+            "install PHP 8.2",
+            StepAction::InstallPackages {
+                packages: vec![
+                    "https://rpms.remirepo.net/fedora/remi-release-45.rpm".into(),
+                    "dnf-plugins-core".into(),
+                    "php82-php-fpm".into(),
+                    "php82-php-cli".into(),
+                ],
+                enable_repos: vec!["remi-modular".into()],
+                label: "PHP 8.2".into(),
+            },
+        ));
+
+        let outcome = execute(&plan, &system, None);
+        assert!(outcome.success, "{outcome:?}");
+        let commands = system.commands.borrow();
+        assert_eq!(
+            commands[0],
+            vec![
+                "dnf".to_string(),
+                "install".to_string(),
+                "-y".to_string(),
+                "--enablerepo=remi-modular".to_string(),
+                "https://rpms.remirepo.net/fedora/remi-release-45.rpm".to_string(),
+                "dnf-plugins-core".to_string(),
+                "php82-php-fpm".to_string(),
+                "php82-php-cli".to_string(),
+            ]
+        );
+        // Nothing is snapshotted, so a failure cannot "uninstall" a package.
+        assert_eq!(outcome.steps[0].status, StepStatus::Ok);
+    }
+
+    #[test]
+    fn removal_steps_run_dnf_remove_with_the_same_packages() {
+        let system = FakeSystem::new();
+        let plan = Plan::new("remove-php", None).push(Step::new(
+            "remove-packages-0",
+            "dnf remove -y php82-php-fpm php82-php-cli",
+            StepAction::RemovePackages {
+                packages: vec!["php82-php-fpm".into(), "php82-php-cli".into()],
+                label: "PHP 8.2".into(),
+            },
+        ));
+
+        let outcome = execute(&plan, &system, None);
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(
+            system.commands.borrow()[0],
+            vec![
+                "dnf".to_string(),
+                "remove".to_string(),
+                "-y".to_string(),
+                "php82-php-fpm".to_string(),
+                "php82-php-cli".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_removal_step_is_skipped() {
+        let system = FakeSystem::new();
+        let plan = Plan::new("remove-php", None).push(Step::new(
+            "remove-packages-0",
+            "dnf remove -y",
+            StepAction::RemovePackages {
+                packages: Vec::new(),
+                label: "PHP".into(),
+            },
+        ));
+        let outcome = execute(&plan, &system, None);
+        assert_eq!(outcome.steps[0].status, StepStatus::Skipped);
+        assert!(system.commands.borrow().is_empty());
     }
 
     #[test]

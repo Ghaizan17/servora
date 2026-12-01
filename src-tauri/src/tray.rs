@@ -153,8 +153,9 @@ fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
         ID_OPEN => show_dashboard(app),
         ID_QUIT => {
-            logging::info("quit requested from tray; leaving services running");
-            app.exit(0);
+            // Quitting is also a decision the user confirms in the window, so the
+            // tray only asks; it never exits on its own.
+            crate::close::on_quit_request(app);
         }
         ID_START_ALL => spawn_batch(app.clone(), ServiceOperation::Start),
         ID_STOP_ALL => spawn_batch(app.clone(), ServiceOperation::Stop),
